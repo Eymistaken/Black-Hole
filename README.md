@@ -32,6 +32,3 @@ A modern desktop browser with hardware-accelerated WebGL 2 (or WebGPU where avai
 
 Ray step counts are bounded for performance, so extremely deep near-horizon detail is approximated. Disk opacity uses a simplified emission-absorption model without scattering. Integrated GPUs will run at reduced internal resolution.
 
-## License
-
-MIT
