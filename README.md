@@ -1,34 +1,52 @@
-## Gargantua Prompt
-
 # Gargantua
 
-A single-file, real-time visualization of a rapidly rotating supermassive black hole. Light paths are integrated through curved spacetime on the GPU, so the black-hole shadow, the photon ring, the wrapped accretion disk and the distorted star field all emerge from the same optical model rather than from screen-space effects.
+A detailed prompt for creating a cinematic, interactive black hole simulation in a single, self-contained HTML file.
 
-The entire renderer — HTML, CSS, shaders and procedural assets — is contained in one file with no build step, no package manager and no runtime downloads. Save it and open it directly in a browser.
+Inspired by Gargantua in *Interstellar*, this project defines a visual and technical brief for rendering a rotating supermassive black hole in the browser. It focuses on gravitational lensing, turbulent accretion flow, relativistic light effects, and a restrained deep-space environment.
 
-## Rendering approach
+The prompt specifies the experience and its acceptance criteria while leaving the rendering architecture open. Research, implementation, visual inspection, and refinement are part of the task.
 
-- Per-pixel ray marching through a Kerr-like geodesic approximation, evaluated entirely in the fragment shader.
-- Volumetric accretion disk with finite scale height, radial density and temperature gradients, and differential rotation.
-- Multi-octave procedural turbulence advected along the orbital flow field, so filamentary structure shears with the plasma instead of sliding across it.
-- Emission derived from a temperature-based color ramp, modulated by relativistic Doppler boosting and gravitational redshift.
-- Procedural star field and faint background structure sampled through the same bent rays, producing lensed and multiply-imaged background sources.
-- HDR accumulation, physically motivated bloom restricted to genuinely intense emission, and filmic tone mapping.
-- Temporal accumulation with adaptive internal resolution to keep thin near-critical structures stable during camera motion.
+## Visual Direction
 
-## Physics represented
+The scene should communicate the scale and optical behavior of a black hole through light and motion. The accretion disk, its gravitationally bent images, and the distorted background should remain coherent as the observer changes position.
 
-Frame dragging and prograde/retrograde asymmetry, deformation of the apparent shadow, higher-order disk images, photon-ring structure, relativistic beaming, gravitational redshift, and Keplerian-like differential orbital velocity. The implementation favors qualitatively correct behavior at interactive frame rates over numerically exact integration.
+The central requirements are:
 
-## Controls
+- **Gravitational lensing:** curved light paths that affect both the accretion disk and the surrounding star field, including secondary images and compressed structure near critical trajectories.
+- **Accretion flow:** a disk with depth, differential rotation, turbulent filaments, local temperature variation, and detail across multiple spatial scales.
+- **Relativistic appearance:** plausible brightness asymmetry, Doppler shifting, gravitational redshift, and effects associated with rapid rotation.
+- **Black hole shadow:** an apparent dark region shaped by light capture and lensing, with luminous structures arising from surrounding emission.
+- **Deep-space environment:** a stable stellar background with varied brightness and color, faint galactic structure, and substantial negative space.
+- **Cinematic rendering:** controlled exposure, deep blacks, preserved highlight detail, restrained bloom, and stable fine structure in motion.
 
-Drag to orbit, scroll to change distance. Camera motion is damped and constrained to keep the subject framed. No on-screen interface is drawn.
+The opening view should be carefully composed. The scene should also hold up at higher inclinations, near the disk plane, and across a useful range of viewing distances.
 
-## Requirements
+## Delivery Requirements
 
-A modern desktop browser with hardware-accelerated WebGL 2 (or WebGPU where available) and a discrete GPU. The renderer scales internal resolution to the display and adapts sample counts to maintain frame rate.
+The requested implementation must be one complete HTML file that opens directly in a modern desktop browser.
 
-## Limitations
+- All code and required assets contained in the file.
+- No installation, build process, local server, or separately downloaded resources.
+- Full-viewport rendering with responsive resizing and sensible high-DPI handling.
+- Smooth mouse interaction for orbiting and changing distance.
+- Camera constraints that preserve usable views during normal interaction.
+- No visible text, labels, controls, branding, or overlays.
+- No introductory sequence or audio by default.
 
-Ray step counts are bounded for performance, so extremely deep near-horizon detail is approximated. Disk opacity uses a simplified emission-absorption model without scattering. Integrated GPUs will run at reduced internal resolution.
+Direct local operation is a core requirement. Rendering choices must remain compatible with opening the file through `file://`.
 
+## Technical Approach
+
+The prompt requires research into relevant physics, rendering methods, and browser capabilities before implementation. It does not prescribe a graphics library, shader structure, or numerical method.
+
+Scientifically informed approximations are acceptable where exact calculations would prevent interactive rendering. Those approximations should preserve geometry-dependent lensing, continuity during camera movement, and the qualitative behavior of the underlying phenomena.
+
+Performance work should protect the most visually important regions. Adaptive sampling, procedural detail, precomputation, and resolution management are possible approaches; their value depends on the image quality and stability they deliver.
+
+## Using the Prompt
+
+Use the full master prompt as the implementation brief. It asks for a finished HTML artifact, including research and internal iteration, rather than a tutorial or an architecture proposal.
+
+Evaluate the resulting implementation by opening it locally, moving the camera through different orientations and distances, and resizing the browser. Pay particular attention to disk wrapping, background lensing, highlight detail, temporal stability, and interaction latency.
+
+The requirements describe the intended result. They do not establish numerical accuracy or guarantee a particular frame rate across hardware and browsers.
