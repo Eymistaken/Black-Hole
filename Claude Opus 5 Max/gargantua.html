@@ -525,8 +525,21 @@ void main(){
   float gtt = -(1.0 - 2.0*r0/Sg);
   float gtp = -2.0*a*r0*st*st/Sg;
   float gpp = (r0*r0 + a*a + 2.0*a*a*r0*st*st/Sg)*st*st;
-  float E = -(gtt*Pt + gtp*Pp);
-  float L =  (gtp*Pt + gpp*Pp);
+  /* (Er,Lr) belong to the ray as aimed: future directed, pointing away from
+     the camera.  The photon that actually lands on this pixel runs the other
+     way along that null curve, and in a dragged metric the two are not the
+     same geodesic - reversing t reverses phi with it.  From k = e0 - n.e,
+     whose camera-frame energy (Er - omg*Lr)/alp is unity, the photon carries */
+  float Er  = -(gtt*Pt + gtp*Pp);
+  float Lr  =  (gtp*Pt + gpp*Pp);
+  float Eph = Er - 2.0*omg*Lr;        /* -k_t   : conserved energy           */
+  float Lph = -Lr;                    /*  k_phi : conserved axial momentum   */
+
+  /* transporting -k walks that photon back out to whatever emitted it, so the
+     integration carries the negated pair and every emission term below uses
+     the photon's own constants.                                             */
+  float E = -Eph;
+  float L = -Lph;
 
   float sJit = 0.87 + 0.13*h11(dot(gl_FragCoord.xy, vec2(0.7548,0.5698))
                               + 13.7*uJit.x + 29.1*uJit.y);
@@ -599,7 +612,7 @@ void main(){
     float Sm = rm*rm + a*a*cm*cm;
     float Dm = max(rm*rm - 2.0*rm + a*a, 1e-5);
     float Am = (rm*rm+a*a)*(rm*rm+a*a) - a*a*Dm*sm*sm;
-    float ds = h*(E - (2.0*a*rm/Am)*L)*inversesqrt(max(Sm*Dm/Am, 1e-9));
+    float ds = h*(Eph - (2.0*a*rm/Am)*Lph)*inversesqrt(max(Sm*Dm/Am, 1e-9));
     ds = max(ds, 0.0);
     pathL += ds;
 
@@ -614,7 +627,7 @@ void main(){
         vec3 D = diskSample(rhom, zm, pm + (sm < 0.0 ? PI : 0.0), lw);
         if(D.y > 1e-6){
           float rr = max(rhom, uRin);
-          float g  = clamp(1.0/max((E - omegaK(rr)*L)*utCirc(rr), 1e-3), 0.04, 7.0);
+          float g  = clamp(1.0/max((Eph - omegaK(rr)*Lph)*utCirc(rr), 1e-3), 0.04, 7.0);
           float bri = D.y*pow(g, uBeam)*uGain*smoothstep(0.0, 0.45, pathL);
           float sig = D.x;
           float tau = sig*ds;
