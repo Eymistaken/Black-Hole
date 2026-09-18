@@ -964,6 +964,62 @@ window.addEventListener('keydown', function(e){
   cam.ldT = Math.min(Math.max(cam.ldT, Math.log(D_MIN)), Math.log(D_MAX));
 });
 
+/* ---------------- aim correction ---------------- *
+ *  A Kerr shadow is not centered on the line of sight.  Retrograde photons
+ *  turn around further out than prograde ones, so the silhouette is pushed
+ *  off axis by about 2*a*sin(theta) in impact parameter - at this spin, a
+ *  good third of its own radius.  The critical curve is the locus of the
+ *  spherical photon orbits; projecting it into the camera's ZAMO sky and
+ *  averaging over the solid angle it encloses gives the yaw that puts the
+ *  shadow back on the optical axis at any spin, latitude or distance.
+ */
+var RPH_PRO = 2.0*(1.0 + Math.cos(Math.acos(-SPIN)*(2.0/3.0)));
+var RPH_RET = 2.0*(1.0 + Math.cos(Math.acos( SPIN)*(2.0/3.0)));
+
+function shadowYaw(px, py, pz){
+  var a = SPIN, a2 = a*a;
+  var w  = px*px + py*py + pz*pz - a2;
+  var r0 = Math.sqrt(Math.max(0.5*(w + Math.sqrt(Math.max(w*w + 4.0*a2*pz*pz, 0.0))), 1e-6));
+  var ct = Math.max(-1.0, Math.min(1.0, pz/r0));
+  var s2 = Math.max(1.0 - ct*ct, 1e-9), st = Math.sqrt(s2);
+  var Sg = r0*r0 + a2*ct*ct;
+  var Dl = Math.max(r0*r0 - 2.0*r0 + a2, 1e-6);
+  var AA = (r0*r0 + a2)*(r0*r0 + a2) - a2*Dl*s2;
+  var alp = Math.sqrt(Sg*Dl/AA), omg = 2.0*a*r0/AA;
+  var pom = Math.max(Math.sqrt(AA/Sg)*st, 1e-6);
+  /* how far inboard of the geometric edge the visible hole reads, in shadow radii */
+  var VIS_TRIM = 0.09;
+  var num = 0.0, den = 0.0, p0 = 0.0, h0 = 0.0, have = false, pLo = 1e9, pHi = -1e9;
+  for(var i=0;i<=96;i++){
+    var r  = RPH_PRO + (RPH_RET - RPH_PRO)*(i/96.0);
+    var rm = r - 1.0;
+    if(Math.abs(rm) < 1e-4){ have = false; continue; }
+    var xi  = (r*r*(3.0 - r) - a2*(1.0 + r))/(a*rm);                /* L/E   */
+    var eta = r*r*r*(4.0*a2 - r*(r - 3.0)*(r - 3.0))/(a2*rm*rm);    /* Q/E^2 */
+    var Th  = eta + a2*ct*ct - xi*xi*ct*ct/s2;      /* theta motion at the camera */
+    if(Th <= 0.0){ have = false; continue; }        /* orbit invisible from here  */
+    var iE  = alp/(1.0 - omg*xi);                   /* 1 / energy in the tetrad   */
+    var nph = (xi/pom)*iE;
+    var nth = Math.sqrt(Th/Sg)*iE;
+    var q   = 1.0 - nph*nph - nth*nth;
+    if(q <= 1e-9){ have = false; continue; }
+    var nr  = Math.sqrt(q);
+    var ps  = Math.atan2(-nph, nr);                 /* sky angle across the axis  */
+    var hh  = Math.atan2( nth, nr);                 /* half-height of the curve   */
+    if(ps < pLo) pLo = ps;
+    if(ps > pHi) pHi = ps;
+    if(have){ var wq = Math.abs(ps - p0)*(hh + h0); num += wq*(ps + p0); den += wq; }
+    p0 = ps; h0 = hh; have = true;
+  }
+  if(den <= 1e-12) return 0.0;
+  /* The hole one sees is not quite the geometric one.  On the side the disk
+     turns toward us the beamed glow runs right up to the critical curve; on
+     the receding side it fades short of it, so the dark patch reads a few
+     percent of its own radius inboard.  That beaming fades as the view goes
+     pole-on, hence the sin(theta) - and the geometric term fades with it. */
+  return 0.5*num/den - VIS_TRIM*0.5*(pHi - pLo)*st;
+}
+
 /* ---------------- tuning ---------------- */
 var TUNE = {
   fov:   46.0*Math.PI/180.0,
@@ -1032,6 +1088,12 @@ function frameStep(now){
   var rl = 1.0/Math.max(Math.hypot(rx,ry,rz), 1e-6);
   rx*=rl; ry*=rl; rz*=rl;
   var ux = ry*fz - rz*fy, uy = rz*fx - rx*fz, uz = rx*fy - ry*fx;
+
+  /* yaw onto the shadow's own center; the rotation is about up, so up holds */
+  var yaw = shadowYaw(cx, cy, cz), cyw = Math.cos(yaw), syw = Math.sin(yaw);
+  var f2x = fx*cyw + rx*syw, f2y = fy*cyw + ry*syw, f2z = fz*cyw + rz*syw;
+  rx = rx*cyw - fx*syw; ry = ry*cyw - fy*syw; rz = rz*cyw - fz*syw;
+  fx = f2x; fy = f2y; fz = f2z;
 
   var asp = OW/OH;
   var tanH = Math.tan(TUNE.fov*0.5);
