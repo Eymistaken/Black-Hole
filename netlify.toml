@@ -1,0 +1,4 @@
+# Home page of karadelik.netlify.app: the simulation that is copied to index.html at build time.
+[build]
+  command = "cp 'Claude Opus 5.6 Max/gargantua.html' index.html"
+  publish = "."

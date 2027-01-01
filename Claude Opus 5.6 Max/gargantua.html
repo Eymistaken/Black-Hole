@@ -1,0 +1,1690 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="data:,">
+<title>Gargantua</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none; }
+  canvas { display: block; position: fixed; inset: 0; width: 100vw; height: 100vh; touch-action: none; user-select: none; -webkit-user-select: none; outline: none; cursor: grab; }
+</style>
+</head>
+<body>
+<canvas id="view" role="img" aria-label="A rotating black hole wrapped in the lensed light of its accretion disk"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // A rotating black hole, ray traced through the exact Kerr metric for every pixel of every frame.
+  //
+  //   tile     a passive scalar carried through a frozen turbulent flow (once, at startup)
+  //   block    the same idea in three dimensions, the raw material of the clouds (once, at startup)
+  //   sky      unresolved starlight and dust of the host galaxy, as a cube map (once, at startup)
+  //   volume   state of the plasma in (azimuth, ln r, height), advected by the true orbital shear
+  //   trace    null geodesics from the camera, and the light of the gas along them
+  //   taa      temporal resolve of the disk, reprojected along the orbits
+  //   compose  stars, galaxies and sky seen through the lens, at full output resolution
+  //   final    glare of the optics, film response, display encoding
+  //
+  // Units: G = c = M = 1, so every length is in gravitational radii.
+
+  // ---- Scene -----------------------------------------------------------------------------------
+  const look = {
+    spin: 0.9,                                       // a/M; prograde disk
+    rOut: 17, rDeep: 1.66,                           // the disk reaches from the innermost stable orbit to here; where the last of the plunging gas disappears
+    dens: 4.2, temp: 7200, gain: 1.6,                // extinction, color temperature and brightness at the inner edge
+    veil: 0.27,                                      // how much more easily red light passes through the gas than blue
+    heatT: 1.30, heatL: 3.60,                        // how temperature and brightness follow the heat profile of the disk
+    fine: 1.5, skewA: 0.9, skewB: 1.9, skewC: 2.9, boilA: 0.0105, boilB: 0.0225, boilC: 0.048,   // strength of the finest scale; lean and evolution of the three scales
+    beam: 1.5, tint: 1.0,                            // Doppler and redshift exponents for brightness (physical: 4) and color (physical: 1)
+    lamp: 1.1, lampZ: 3.5, shade: 2.5, merge: 0.5,   // light of the innermost region: strength, height, absorption; how much contrast survives a cross-fade
+    life: 0.55, span: 50, born: 0.0,                 // lifetime of a cloud in orbits, but no longer than this many GM/c^3; its age at birth
+    rate: 1.8,                                       // GM/c^3 of disk time per second
+    starGain: 0.028, starSigma: 0.60, starHue: 1.5, arc: 0.55, arcMax: 9,   // arc: size a star image is stretched from, in pixels
+    skyGain: 0.085, galaxyGain: 0.25,
+    crisp: 1.5, exposure: 0.92, meter: 0.19, lean: 0.25, glare: 0.25, wings: 0.85, vivid: 1.35, punch: 1.2, grain: 1.2,
+  };
+  const hero = {                                     // opening shot; angles in degrees
+    az: 0, el: 12, dist: 31, fov: 46, wide: 14, roll: -5, sx: 0.0, sy: 0.0,
+    gLon: 25, gLat: 14, gTilt: 140,                  // where the galactic center sits relative to the hole
+  };
+
+  const canvas = document.getElementById('view');
+  const S0 = Math.log(1.6), S1 = Math.log(18.4);
+  let gl, R;                          // context and all GPU resources
+
+  const rad = Math.PI / 180, clamp = (x, a, b) => Math.min(b, Math.max(a, x)), smooth = (a, b, x) => { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); };
+
+  // ---- Small WebGL layer -----------------------------------------------------------------------
+  const SRC = { 
+common: `precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp sampler3D;
+precision highp samplerCube;
+const float PI = 3.14159265358979;
+const float TAU = 6.28318530717959;
+// Integer hash (Jarzynski & Olano 2020); no trigonometric hashing, so it is identical on every GPU.
+uvec3 pcg3d(uvec3 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  return v;
+}
+vec3 hash3(ivec3 p) { return vec3(pcg3d(uvec3(p))) * (1.0 / 4294967296.0); }
+float sq(float x) { return x * x; }
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+// One invalid number would spread through the glare over the whole picture; nothing like it may leave a pass.
+vec4 valid(vec4 c) { return abs(dot(c, vec4(1.0))) < 1e6 ? c : vec4(0.0, 0.0, 0.0, 1.0); }
+`,
+quadVert: `void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+`,
+edgeVert: `layout(location = 0) in vec2 aAt;      // strip along the critical curve, in clip space
+void main() { gl_Position = vec4(aAt, 0.0, 1.0); }
+`,
+finalVert: `// Full-screen triangle that also meters the frame, once per vertex instead of once per pixel.
+uniform sampler2D uMean;
+uniform vec4 uFilm;      // exposure, glare fraction, grain, fade
+uniform vec2 uMeter;     // mean luminance that is exposed normally, strength of the adaptation
+flat out float vExposure;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+  // The exposure leans with the scene like that of a camera operator: a frame full of light is held
+  // back so that it keeps its gradations.
+  float m = 0.0;
+  for (int i = 0; i < 40; i++) m += dot(textureLod(uMean, (vec2(i % 8, i / 8) + 0.5) / vec2(8.0, 5.0), 0.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+  vExposure = uFilm.x * clamp(pow(uMeter.x / (m / 40.0 + 1e-4), uMeter.y), 0.5, 1.15);
+}
+`,
+noise: `// Periodic block of noise, one layer per draw: the raw material of the clouds.
+//   r: three octaves of gradient noise   g: one octave, middle band   b: one octave, high band
+//   a: inverted cellular noise, which becomes the knots
+uniform vec2 uRes;
+uniform float uZ;
+out vec4 o;
+vec3 cell(ivec3 c, int per, int seed) { c -= per * (c / per); c += per * ivec3(lessThan(c, ivec3(0))); return vec3(pcg3d(uvec3(c) + uint(seed * 7919))) * (1.0 / 4294967296.0); }
+float perlin(vec3 x, int per, int seed) {
+  ivec3 i = ivec3(floor(x)); vec3 f = x - vec3(i), u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  float s = 0.0;
+  for (int k = 0; k < 8; k++) {
+    ivec3 c = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+    vec3 w = mix(1.0 - u, u, vec3(c));
+    s += w.x * w.y * w.z * dot(normalize(cell(i + c, per, seed) * 2.0 - 1.0 + 1e-5), f - vec3(c));
+  }
+  return s * 1.42;
+}
+float worley(vec3 x, int per, int seed) {
+  ivec3 i = ivec3(floor(x)); vec3 f = x - vec3(i); float d = 9.0;
+  for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int w = -1; w <= 1; w++) {
+    vec3 p = vec3(w, y, z) + cell(i + ivec3(w, y, z), per, seed) - f;
+    d = min(d, dot(p, p));
+  }
+  return sqrt(d);
+}
+void main() {
+  vec3 p = vec3(gl_FragCoord.xy / uRes, uZ);
+  float a = 0.54 * perlin(p * 4.0, 4, 1) + 0.30 * perlin(p * 8.0, 8, 2) + 0.16 * perlin(p * 17.0, 17, 3);
+  float w = 0.68 * (1.0 - clamp(1.18 * worley(p * 6.0, 6, 6), 0.0, 1.0)) + 0.42 * (1.0 - clamp(1.20 * worley(p * 13.0, 13, 7), 0.0, 1.0));
+  o = vec4(clamp(1.18 * a + 0.5, 0.0, 1.0), clamp(0.80 * perlin(p * 9.0, 9, 4) + 0.5, 0.0, 1.0),
+           clamp(0.80 * perlin(p * 23.0, 23, 5) + 0.5, 0.0, 1.0), pow(clamp(w, 0.0, 1.0), 0.85));
+}
+`,
+fiber: `// Small copy of the noise that only keeps what the finest scale needs, so that it stays in the GPU's cache.
+//   r: variation of the density   g: ridges, which become magnetized filaments
+uniform sampler3D uNoise;
+uniform vec2 uRes;
+uniform float uZ;
+out vec4 o;
+void main() {
+  vec4 n = textureLod(uNoise, vec3(gl_FragCoord.xy / uRes, uZ), 0.0);
+  o = vec4(0.5 + (0.34 * (n.r - 0.5) + 0.12 * (n.g - 0.5)) / 0.6, pow(1.0 - abs(2.0 * n.b - 1.0), 1.35), 0.0, 1.0);
+}
+`,
+mip: `// One level of the mip chain of a solid, up to four layers per draw. Each voxel is the mean of the
+// eight below it, which a linear fetch at their common corner delivers.
+uniform sampler3D uSrc;        // restricted to the level below
+uniform vec3 uSize;            // size of the level being written
+uniform float uFirst;          // first layer of this draw
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+vec4 at(float k) { return textureLod(uSrc, vec3(gl_FragCoord.xy / uSize.xy, (uFirst + k + 0.5) / uSize.z), 0.0); }
+void main() { o0 = at(0.0); o1 = at(1.0); o2 = at(2.0); o3 = at(3.0); }
+`,
+volume: `// State of the plasma in (phi, ln r, height), four layers of height per draw (see disk.glsl).
+uniform sampler3D uNoise, uPrev;      // uPrev: the plasma as it was built last, which casts the shadows
+uniform vec2 uRes, uS;         // resolution, ln r range
+uniform vec2 uLayer;           // first layer, number of layers
+uniform float uSpin;
+uniform vec3 uSkew;            // how far every scale is laid along the shear at birth, in radians per unit of ln r
+uniform vec3 uBoil;            // evolution of every scale with age
+uniform vec4 uLamp;            // light of the innermost region: strength, height above the hole, absorption; time since the last build
+uniform float uMerge;          // 0: cross-fades soften the clouds  1: they keep their full contrast
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+// The plasma: a translucent, turbulent disk that reaches down to the innermost stable orbit. Dense gas
+// shines many times brighter than thin gas, which mostly absorbs, so clouds glow and lanes stay dark.
+const float REACH = 2.1;       // the volume spans this many scale heights to either side
+uniform vec4 uDisk;            // innermost stable orbit, outer edge, ln r range of the tables
+uniform sampler2D uRadial;     // by ln r: scale height (z/r), log of temperature, log of source strength, density
+vec4 radial(float s) { return textureLod(uRadial, vec2((s - uDisk.z) / (uDisk.w - uDisk.z), 0.5), 0.0); }
+
+// What the volume stores, and how it is packed into bytes.
+//   x: density, before the finest scale is added   y: knots   z: filaments   w: variation of the temperature
+vec4 pack(vec4 p) { return vec4((p.x + 0.2) / 1.5, p.y / 1.6, p.z, 0.5 + 0.6 * p.w); }
+vec4 unpack(vec4 v) { return vec4(v.x * 1.5 - 0.2, v.y * 1.6, v.z, (v.w - 0.5) / 0.6); }
+
+// Density factor and source factor at height q (in scale heights), with the finest noise n mixed in
+// (see fiber.frag). RIDGE is the mean of its second channel.
+const float RIDGE = 0.60;
+vec2 plasma(vec4 p, float q, vec2 n, float fine) {
+  float fil = mix(RIDGE, n.g, fine);
+  float d = (p.x + fine * 0.6 * (n.r - 0.5)) * mix(0.58, 1.40, 0.45 * fil + 0.55 * p.z);
+  float t = smoothstep(0.19, 0.81, d), z = abs(q - 0.30 * (2.0 * fil - 1.0));
+  // products close to t^1.28, z^1.65 and t^1.9
+  return vec2((0.07 + 1.10 * t * (0.67 + 0.33 * t)) * exp(-1.55 * z * (0.35 + 0.65 * z)), (1.0 + 1.75 * p.y) * (0.13 + 1.80 * t * t * (1.1 - 0.1 * t)));
+}
+// The rim is ragged: it follows the slow variation w.
+float rim(float r, float w) { float e = uDisk.y * (0.93 + 0.11 * w); return 1.0 - smoothstep(0.68 * e, 1.02 * e, r); }
+// Life cycle of the turbulence. Structure is organized in overlapping rings of ln r; inside each
+// ring two generations are born, sheared into trailing filaments by differential rotation, and
+// dissolve while the next one grows. Nothing winds up without bound and nothing loops.
+const float RING = 0.36;
+uniform vec4 uRing[14];        // per ring: age and serial number of both generations
+uniform vec2 uRingW[14];       // and their weights
+struct Flow { float w, x, s, shear, age; vec3 h; };   // weight, co-moving azimuth and ln r, d(azimuth)/d(ln r), age, random offsets
+Flow flow(float ring, int life, float s, float phi, float Om, float dOm, float wr) {
+  Flow f;
+  int j = clamp(int(ring), 0, 13);
+  vec4 q = uRing[j];
+  float age = life == 0 ? q.x : q.z, id = life == 0 ? q.y : q.w;
+  f.w = wr * (life == 0 ? uRingW[j].x : uRingW[j].y);
+  f.h = hash3(ivec3(j, int(id), life + 11));
+  f.x = phi - Om * age;
+  f.s = s + 0.010 * Om * age;    // everything drifts slowly inward
+  f.shear = -dOm * age;
+  f.age = age;
+  return f;
+}
+Flow F[4];
+float gInv, gQ, gLod0, gLod1, gSpiral[4], gHeight, gPhi, gR;
+
+vec4 cloud(int k, float z) {
+  Flow f = F[k];
+  float q = f.s - gQ;
+  // large lobes, and the turbulent cells they stir
+  vec4 a = textureLod(uNoise, vec3((f.x + uSkew.x * q) * (3.0 / TAU), q * 0.75, z * 0.085 + uBoil.x * f.age) + f.h, gLod0);
+  vec3 w = a.rgb - 0.5;
+  vec4 b = textureLod(uNoise, vec3((f.x + uSkew.y * q) * (8.0 / TAU), q * 1.85, z * 0.30 + uBoil.y * f.age) + f.h.zxy + 0.17 * w.zxy, gLod1);
+  float d = 0.50 + 0.48 * (2.0 * w.r + 0.55 * w.g) + 0.44 * (2.0 * b.r - 1.0 + 0.60 * (b.b - 0.5));
+  float knot = pow(clamp(a.a * 1.22 - 0.40, 0.0, 1.0), 2.3) + 0.45 * pow(clamp(b.a * 1.20 - 0.42, 0.0, 1.0), 2.8);
+  return vec4(d * gSpiral[k], knot, pow(1.0 - abs(2.0 * b.g - 1.0), 1.25), (b.b - 0.5) + 0.6 * w.b);
+}
+// Light from the innermost region. It is so strongly bent around the hole that it also shines down on the
+// disk from above and below, where the image of the far side arches over the shadow.
+float shine(float z, float phi, float r) {
+  float side = z < 0.0 ? -1.0 : 1.0, seen = 0.0, r1 = r, rs = 0.5 * uDisk.x, step_ = 0.03;
+  for (int i = 0; i < 7; i++) {
+    float r2 = r1 * exp(-step_);
+    if (r2 < rs * 1.1) break;
+    float rm = sqrt(r1 * r2), sm = log(rm);
+    vec4 T = radial(sm);
+    float q = mix(z * r * gHeight, uLamp.y * side, (r - rm) / (r - rs)) / (rm * T.x);
+    if (abs(q) > REACH) break;
+    vec4 p = unpack(textureLod(uPrev, vec3((phi - uLamp.w / (rm * sqrt(rm) + uSpin)) / TAU, (sm - uS.x) / (uS.y - uS.x), 0.5 + 0.5 * q / REACH), float(i) * 0.4));
+    seen += plasma(p, q, vec2(0.5), 0.0).x * rim(rm, p.w) * T.w * (r1 - r2);
+    r1 = r2; step_ *= 1.5;
+  }
+  return exp(-uLamp.z * seen);
+}
+vec4 layer(float index) {
+  float z = (2.0 * (index + 0.5) / uLayer.y - 1.0) * REACH;
+  const vec4 mean = vec4(0.5, 0.12, 0.72, 0.0);
+  vec4 p = vec4(0.0);
+  for (int k = 0; k < 4; k++) if (F[k].w > 1e-3) p += F[k].w * (cloud(k, z) - mean);
+  p = mean + p * gInv;
+  p.y += uLamp.x * shine(z, gPhi, gR);
+  return pack(p);
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / uRes;
+  float phi = uv.x * TAU, s = mix(uS.x, uS.y, uv.y), r = exp(s), r32 = r * sqrt(r);
+  float Om = 1.0 / (r32 + uSpin), dOm = -1.5 * r32 * Om * Om;
+  float rj = s / RING, j = floor(rj), wa = sq(cos(0.5 * PI * (rj - j))), w2 = 1e-4, shear = 0.0;
+  for (int k = 0; k < 4; k++) {
+    Flow f = flow(j + float(k >> 1), k & 1, s, phi, Om, dOm, k < 2 ? wa : 1.0 - wa);
+    F[k] = f; w2 += f.w * f.w; shear += f.w * f.shear;
+    gSpiral[k] = mix(0.80, 1.20, 0.5 + 0.5 * cos(2.0 * f.x + 3.1 * (f.s - log(uDisk.x)) + 6.28 * f.h.x));
+  }
+  gInv = pow(w2, -0.5 * uMerge);
+  gQ = log(uDisk.x); gPhi = phi; gR = r; gHeight = radial(s).x;
+  float n = float(textureSize(uNoise, 0).x), ds = (uS.y - uS.x) / uRes.y, dp = TAU / uRes.x;
+  gLod0 = max(0.0, log2(n * max(dp * 3.0 / TAU, ds * length(vec2((uSkew.x + shear) * 3.0 / TAU, 0.75)))) + 0.2);
+  gLod1 = max(0.0, log2(n * max(dp * 8.0 / TAU, ds * length(vec2((uSkew.y + shear) * 8.0 / TAU, 1.85)))) + 0.2);
+  o0 = layer(uLayer.x); o1 = layer(uLayer.x + 1.0); o2 = layer(uLayer.x + 2.0); o3 = layer(uLayer.x + 3.0);
+}
+`,
+trace: `// Per-pixel null geodesics of the Kerr metric (M = 1), traced backward from the camera.
+// In Mino time the photon separates into u = 1/r and a unit vector n that moves like a
+// Neumann oscillator on the sphere, so there is no polar singularity and each step costs
+// a few polynomial evaluations. A Runge-Kutta-Nystrom step integrates both.
+uniform sampler3D uVolume, uFibers;
+uniform sampler2D uBody;
+uniform vec4 uCam;       // r, sin(theta), cos(theta), phi
+uniform vec4 uFido;      // alpha, omega*varpi, rho, sqrt(Delta)
+uniform float uSigRho;   // Sigma / rho
+uniform mat3 uBasis;     // right, up, forward in (r, theta, phi) components
+uniform vec4 uLens;      // tan half extents, principal point shift
+uniform vec2 uRes, uJitter;
+uniform vec2 uS;
+uniform float uSpin, uUh, uAge;  // uAge: time since the volume was built
+uniform vec4 uGlow;      // emission gain, Doppler exponents of brightness and color, strength of the finest structure
+uniform float uTemp;     // logarithm of the temperature at the inner edge
+uniform vec3 uVeil;      // extinction by color: like dust, the gas lets red light through more easily than blue
+uniform vec4 uRing[14];  // ages and serial numbers of the two generations in every ring of ln r (see flow.glsl)
+uniform vec2 uRingW[14]; // their weights
+uniform vec3 uRingH[28]; // and random offsets
+uniform vec2 uFine;      // finest scale: how far it is laid along the shear at birth, evolution with age
+layout(location = 0) out vec4 oColor;  // disk radiance, transmittance
+#ifndef TAPS
+layout(location = 1) out vec4 oDir;    // celestial direction, 1 when the ray escapes
+layout(location = 2) out vec4 oPos;    // orbital position of the visible gas, image order + 1, pixels to the photon ring
+#endif
+uniform float uRim;      // width of the strip along the critical curve, in pixels
+uniform float uDeep, uThick;  // innermost radius that still holds gas, largest scale height
+// The plasma: a translucent, turbulent disk that reaches down to the innermost stable orbit. Dense gas
+// shines many times brighter than thin gas, which mostly absorbs, so clouds glow and lanes stay dark.
+const float REACH = 2.1;       // the volume spans this many scale heights to either side
+uniform vec4 uDisk;            // innermost stable orbit, outer edge, ln r range of the tables
+uniform sampler2D uRadial;     // by ln r: scale height (z/r), log of temperature, log of source strength, density
+vec4 radial(float s) { return textureLod(uRadial, vec2((s - uDisk.z) / (uDisk.w - uDisk.z), 0.5), 0.0); }
+
+// What the volume stores, and how it is packed into bytes.
+//   x: density, before the finest scale is added   y: knots   z: filaments   w: variation of the temperature
+vec4 pack(vec4 p) { return vec4((p.x + 0.2) / 1.5, p.y / 1.6, p.z, 0.5 + 0.6 * p.w); }
+vec4 unpack(vec4 v) { return vec4(v.x * 1.5 - 0.2, v.y * 1.6, v.z, (v.w - 0.5) / 0.6); }
+
+// Density factor and source factor at height q (in scale heights), with the finest noise n mixed in
+// (see fiber.frag). RIDGE is the mean of its second channel.
+const float RIDGE = 0.60;
+vec2 plasma(vec4 p, float q, vec2 n, float fine) {
+  float fil = mix(RIDGE, n.g, fine);
+  float d = (p.x + fine * 0.6 * (n.r - 0.5)) * mix(0.58, 1.40, 0.45 * fil + 0.55 * p.z);
+  float t = smoothstep(0.19, 0.81, d), z = abs(q - 0.30 * (2.0 * fil - 1.0));
+  // products close to t^1.28, z^1.65 and t^1.9
+  return vec2((0.07 + 1.10 * t * (0.67 + 0.33 * t)) * exp(-1.55 * z * (0.35 + 0.65 * z)), (1.0 + 1.75 * p.y) * (0.13 + 1.80 * t * t * (1.1 - 0.1 * t)));
+}
+// The rim is ragged: it follows the slow variation w.
+float rim(float r, float w) { float e = uDisk.y * (0.93 + 0.11 * w); return 1.0 - smoothstep(0.68 * e, 1.02 * e, r); }
+#ifndef MAX_STEPS
+#define MAX_STEPS 90
+#endif
+#ifndef STEP_ANGLE
+#define STEP_ANGLE 0.135
+#endif
+#ifndef MAX_GAS
+#define MAX_GAS 40
+#endif
+float a2, c1, c2, c3, kN, lam;   // constants of motion of the current ray
+float accU(float u) { return u * (c1 + u * (c2 + c3 * u)); }
+vec3 accN(vec3 n) { vec3 q = -(kN + 2.0 * a2 * n.z * n.z) * n; q.z += a2 * n.z; return q; }
+float drag(float u) { return -uSpin * u * (2.0 - uSpin * lam * u) / max(1.0 - 2.0 * u + a2 * u * u, 1e-3); }
+
+struct State { float u, du, psi; vec3 n, dn; };
+void advance(inout State y, float h) {
+  float h2 = h * h;
+  float a = accU(y.u); vec3 A = accN(y.n);
+  float um = y.u + 0.5 * h * y.du + 0.125 * h2 * a;
+  vec3 nm = y.n + 0.5 * h * y.dn + 0.125 * h2 * A;
+  float b = accU(um); vec3 B = accN(nm);
+  float ue = y.u + h * y.du + 0.5 * h2 * b;
+  vec3 ne = y.n + h * y.dn + 0.5 * h2 * B;
+  float c = accU(ue); vec3 C = accN(ne);
+  float q0 = drag(y.u), q1 = drag(um);
+  y.u += h * y.du + h2 / 6.0 * (a + 2.0 * b);
+  y.n += h * y.dn + h2 / 6.0 * (A + 2.0 * B);
+  y.du += h / 6.0 * (a + 4.0 * b + c);
+  y.dn += h / 6.0 * (A + 4.0 * B + C);
+  y.psi += h / 6.0 * (q0 + 4.0 * q1 + drag(y.u));
+}
+
+// One passage through the gas. p, k: where and in which direction the ray crosses the reference height.
+// order: how often it has crossed the midplane before, whether or not there was gas; every crossing
+// belongs to another image of the disk, squeezed about twentyfold compared with the one before. Gas on
+// the near side of the hole always counts as 0, even if a low camera looks at it from across the plane.
+struct Pass { State y; float skip, len; vec2 p; vec3 k; float on, cut, order, climb; };   // climb: d(n.z) per unit of Mino time
+
+vec2 spin2(vec2 v, float a) { float c = cos(a), s = sin(a); return vec2(c * v.x - s * v.y, s * v.x + c * v.y); }
+
+// The table covers 1000 to 40000 K on a logarithmic scale.
+vec3 bodyColor(float logT) { return texture(uBody, vec2((logT - 6.9077553) / 3.6888795, 0.5)).rgb; }
+
+// Light given off by the gas per unit of optical depth, as it arrives at the camera. T: radial profile.
+vec3 emission(float r, vec4 T, float glow, vec4 p, float E) {
+  // inside the innermost stable orbit the gas plunges, and keeps the energy it had there
+  float x = max(r, uDisk.x), r32 = x * sqrt(x), ut = (1.0 + uSpin / r32) / sqrt(1.0 - 3.0 / x + 2.0 * uSpin / r32);
+  float lg = log(clamp(E / (ut * (1.0 - lam / (r32 + uSpin))), 0.05, 4.0));
+  return bodyColor(uTemp + T.y + log((1.0 + 0.34 * p.y) * (1.0 + 0.18 * p.w)) + uGlow.z * lg) * (uGlow.x * glow * exp(T.z + uGlow.y * lg));
+}
+// Proper length of a path element per unit of Mino time, for an observer who is dragged along by the hole.
+float span(float r) {
+  float D = r * r - 2.0 * r + a2, A = sq(r * r + a2) - a2 * D;
+  return r * (1.0 - 2.0 * uSpin * r * lam / A) * sqrt(A / max(D, 0.05));
+}
+
+// The finest scale of the turbulence, too fine for the volume, evaluated where a pixel can resolve it.
+// It shares the life cycle and the shear of the larger clouds, so it belongs to the same moving gas.
+// Up to four generations overlap at any place; each sample draws one of them with a chance equal to
+// its weight, which costs a quarter of reading them all and averages to the same blend.
+const float RING = 0.36;
+vec2 finest(float s, float phi, float q, float r32, float foot, float pick, vec4 p) {
+  float rj = s / RING, j = floor(rj), wb = smoothstep(0.25, 0.75, rj - j);
+  int ring = int(j);
+  if (pick < wb) { ring++; pick /= wb; } else pick = (pick - wb) / (1.0 - wb);
+  vec4 A = uRing[ring];
+  bool first = pick < uRingW[ring].x;
+  const vec3 N = vec3(21.0 / TAU, 4.6, 0.85);
+  float Om = 1.0 / (r32 + uSpin), age = first ? A.x : A.z, turn = Om * age, e = s + 0.010 * turn - log(uDisk.x);
+  float lod = log2(float(textureSize(uFibers, 0).x) * foot * length(vec2(N.x * (1.5 * r32 * Om * turn + uFine.x), N.y)));
+  return textureLod(uFibers, vec3(phi - turn + uFine.x * e, e, q) * N + vec3(0.0, 0.0, uFine.y * age) + uRingH[2 * ring + (first ? 0 : 1)] + 0.10 * (p.xwz - 0.5), max(lod, 0.0)).rg;
+}
+
+// Marches one passage of the ray through the gas. 'light' is the luminance it added; 'seen' tells
+// whether that light comes from around the reference crossing, whose motion the resolve follows.
+// bundle: width of the pixel's ray bundle relative to an undeflected one, coarsest level of the volume.
+void shade(Pass P, vec2 bundle, float noise, float E, inout vec3 C, inout vec3 Tr, out float light, out float seen) {
+  State y = P.y;
+  vec3 origin = vec3(0.0);              // luminance-weighted position and its weight
+  advance(y, P.skip);
+  float left = P.len, rate = 0.0, fl = 1.0 / (uS.y - uS.x), H = radial(-log(y.u)).x;
+  vec2 size = vec2(textureSize(uVolume, 0).yz);
+  float a0 = accU(y.u); vec3 A0 = accN(y.n);
+  for (int i = 0; i < MAX_GAS; i++) {
+    float gap = abs(y.n.z) - REACH * H, h;
+    float rN = abs(y.dn.z) + 1e-4, rH = length(vec2(length(y.dn.xy), y.du / y.u)) + 1e-3;
+    // empty space above the clouds is crossed without a sample: one that happened to land in the gas at its
+    // end would count for the whole stride and leave a bright speck
+    if (gap > 0.0) h = min((gap + 0.15 * H) / (rN + 0.10 * rH), 0.20 / rH);      // the surface of the gas is not level
+    else h = min(min((rate > 0.0 ? 0.40 : 0.60) * H / rN, mix(0.045, 0.065, smoothstep(0.15, 0.08, y.u)) / rH), 0.5 / (rate + 1e-3));
+    // rays that run through the whole disk have to hurry to finish within the step budget, but only
+    // toward the end, where most of their light has long been absorbed, and no faster than a step is valid
+    if (i > MAX_GAS * 5 / 8) h = max(h, min(left / float(MAX_GAS - i), 0.3 / rH));
+    h = min(h, left);
+    State z = y;
+    z.u += h * y.du + 0.5 * h * h * a0;
+    z.n += h * y.dn + 0.5 * h * h * A0;
+    float a1 = accU(z.u); vec3 A1 = accN(z.n);
+    z.du += 0.5 * h * (a0 + a1); z.dn += 0.5 * h * (A0 + A1);
+    z.psi += h * drag(0.5 * (y.u + z.u));
+    float q = fract(noise + 0.618034 * float(i));
+    float r = 1.0 / mix(y.u, z.u, q), s = log(r);
+    vec3 n = mix(y.n, z.n, q);
+    vec2 xy = spin2(n.xy, mix(y.psi, z.psi, q));
+    vec4 T = radial(s); H = T.x;
+    float k = n.z / H;
+    rate = 0.0;
+    if (gap <= 0.0 && abs(k) < REACH && T.w > 1e-4) {
+      float phi = atan(xy.y, xy.x) + uCam.w, r32 = r * sqrt(r), near = length(n * r - vec3(uCam.y, 0.0, uCam.z) * uCam.x);
+      float foot = bundle.x * near * 2.0 * uLens.y / (uRes.y * r), fine = smoothstep(0.011, 0.004, foot) * smoothstep(1.9, 1.5, abs(k)) * smoothstep(0.03, 0.10, Tr.g) * uGlow.w;
+      float lod = clamp(log2(foot * max(size.x * fl, size.y / (2.0 * REACH * H))) - 0.6, 0.0, bundle.y);
+      vec4 p = unpack(textureLod(uVolume, vec3((phi - uAge / (r32 + uSpin)) / TAU, (s - uS.x) * fl, 0.5 + 0.5 * k / REACH), lod));
+      vec2 f = vec2(0.5);
+      if (fine > 0.0) f = finest(s, phi, k, r32, foot, fract(noise * 7.31 + 0.7548777 * float(i)), p);
+      vec2 g = plasma(p, k, f, fine);
+      g.x *= rim(r, p.w);
+      if (g.x > 1e-3) {
+        float dt = g.x * T.w * h * span(r) * smoothstep(0.4, 3.0, near);
+        rate = dt / h;
+        vec3 through = exp(-dt * uVeil), add = Tr * (1.0 - through) / uVeil * emission(r, T, g.y, p, E);
+        C += add;
+        origin += luma(add) * vec3(xy * r, 1.0);
+        Tr *= through;
+        if (Tr.r < 0.01) { Tr = vec3(0.0); break; }
+      }
+    }
+    left -= h;
+    if (left <= 1e-6) break;
+    y = z; a0 = a1; A0 = A1;
+  }
+  light = origin.z;
+  seen = P.cut * step(length(origin.xy - P.p * origin.z), 0.25 * length(P.p) * origin.z);
+}
+
+// Higher images are squeezed so much that only the mean state of the gas matters: one sample, and
+// the optical depth of the whole column in closed form (the integral of the density over height).
+void glimpse(Pass P, float E, inout vec3 C, inout vec3 Tr) {
+  float r = length(P.p), s = log(r), lod = P.order < 1.5 ? 1.5 : 4.0;
+  if (P.cut < 0.5 || r > uDisk.y * 1.05) return;
+  vec4 T = radial(s), p = unpack(textureLod(uVolume, vec3((atan(P.p.y, P.p.x) + uCam.w - uAge / (r * sqrt(r) + uSpin)) / TAU, (s - uS.x) / (uS.y - uS.x), 0.5), lod));
+  vec2 g = plasma(p, 0.0, vec2(0.5), 0.0);
+  vec3 through = exp(-uVeil * (g.x * rim(r, p.w) * T.w * 1.371 * T.x * span(r) / max(P.climb, 0.05)));
+  C += Tr * (1.0 - through) / uVeil * emission(r, T, g.y, p, E);
+  Tr *= through;
+}
+
+// How much wider the pixel's ray bundle is where it meets the gas than it would be without deflection.
+// Measured across the ray, not along the disk: a grazing view must not blur what it can actually resolve.
+// Where neighboring pixels see different sheets of gas the difference between them means nothing.
+float bundle(Pass P, float most) {
+  vec3 X = vec3(dFdx(P.p), 0.0), Y = vec3(dFdy(P.p), 0.0);
+  float torn = fwidth(P.cut) + fwidth(P.on) + fwidth(P.order);
+  X -= P.k * dot(P.k, X); Y -= P.k * dot(P.k, Y);
+  float w = sqrt(max(dot(X, X), dot(Y, Y))) * uRes.y / (2.0 * uLens.y * length(P.p - vec2(uCam.x * uCam.y, 0.0)) + 1e-6);
+  return torn > 0.0 || P.cut < 0.5 || w > most ? 1.2 : w + 0.05;
+}
+
+struct Ray { Pass p0, p1, p2; float energy, fate, barrier; vec3 dir; };
+// Sets the constants of motion for the ray through a pixel and returns the height of its radial
+// barrier. The barrier vanishes exactly on the critical curve, so its value divided by its
+// screen-space gradient is the distance to the photon ring in pixels.
+float aim(vec2 pixel, out State y, out float E) {
+  vec2 ndc = pixel / uRes * 2.0 - 1.0;
+  vec3 d = normalize(uBasis * vec3(ndc * uLens.xy + uLens.zw, 1.0));
+  // constants of motion from the momentum measured by the local zero-angular-momentum observer
+  E = 1.0 / (uFido.x - uFido.y * d.z);
+  float tp = E * uFido.z * d.y, pp = E * uSigRho * d.z;
+  a2 = uSpin * uSpin;
+  lam = -pp * uCam.y;
+  kN = tp * tp + pp * pp - a2 * uCam.z * uCam.z;
+  float eta = kN - lam * lam;
+  c1 = a2 - kN; c2 = 3.0 * (sq(lam - uSpin) + eta); c3 = -2.0 * a2 * eta;
+  float ub = -2.0 * c1 / (c2 + sqrt(max(c2 * c2 - 4.0 * c1 * c3, 0.0)) + 1e-6);
+  ub = clamp(ub, 0.0, uUh);
+  y.u = 1.0 / uCam.x; y.du = -E * uFido.z * uFido.w * d.x * y.u * y.u; y.psi = 0.0;
+  y.n = vec3(uCam.y, 0.0, uCam.z); y.dn = vec3(tp * uCam.z, pp, -tp * uCam.y);
+  return 1.0 + ub * ub * (c1 + ub * (c2 * (2.0 / 3.0) + 0.5 * c3 * ub));
+}
+
+void keep(inout Ray R, Pass P, inout int m) { if (m == 0) R.p0 = P; else if (m == 1) R.p1 = P; else if (m == 2) R.p2 = P; m++; }
+// Follows one ray through the whole spacetime and records where it meets the disk.
+void follow(vec2 pixel, out Ray R) {
+  State y;
+  R.barrier = aim(pixel, y, R.energy);
+  R.fate = 0.0; R.dir = vec3(0.0);
+  Pass none; none.y = y; none.skip = none.len = none.on = none.cut = none.order = 0.0; none.climb = 1.0; none.p = vec2(1e3, 0.0); none.k = vec3(0.0, 0.0, 1.0);
+  R.p0 = R.p1 = R.p2 = none;
+  int m = 0; bool inside = false, front = false; float turns = 0.0, path = 0.0, from = 0.0, speed = sqrt(max(kN, 0.0));
+  float h0 = STEP_ANGLE / sqrt(max(kN, 0.0) + 6.0);
+  float uo = 0.95 / uDisk.y, ui = 1.0 / uDeep, slab = REACH * uThick, ref = 0.0;
+  Pass P = none;
+
+  for (int i = 0; i < MAX_STEPS; i++) {
+    State z = y;
+    float h = h0 * (1.0 + 1.1 * smoothstep(0.045, 0.018, y.u));   // longer strides where space is nearly flat
+    advance(z, h);
+    // Clip of this step against the gas-bearing washer. The path is treated as straight, and the washer
+    // is widened by what that can be wrong; the march itself follows the true path.
+    float dz = z.n.z - y.n.z, du = z.u - y.u, ez = 0.125 * h * h * abs(accN(y.n).z) + 1e-5, eu = 0.125 * h * h * abs(accU(y.u)) + 1e-5;
+    dz = abs(dz) < 1e-7 ? 1e-7 : dz; du = abs(du) < 1e-9 ? 1e-9 : du;
+    vec2 tz = (vec2(-slab - ez, slab + ez) - y.n.z) / dz, tu = (vec2(uo - eu, ui + eu) - y.u) / du;
+    float t0 = max(max(min(tz.x, tz.y), min(tu.x, tu.y)), 0.0), t1 = min(min(max(tz.x, tz.y), max(tu.x, tu.y)), 1.0);
+    bool hit = t0 < t1;
+    // The edge of the washer moves a little from step to step, so a passage only ends with a step that
+    // misses the washer or enters it anew. Ending it earlier would cut some passages in two.
+    if (inside && (!hit || t0 > 0.0)) {
+      keep(R, P, m); inside = false;
+#ifdef TAPS
+      if (m > 2) break;               // nothing behind the third sheet of gas can still be seen
+#endif
+    }
+    if (hit) {
+      if (!inside) {
+        inside = true; P = none; P.y = y; P.skip = t0 * h; P.on = 1.0; from = path + P.skip; front = from * speed < 1.9;
+        bool crossed = y.n.z * z.n.z < 0.0 && y.n.z < t0 * (y.n.z - z.n.z) == (y.n.z > z.n.z);
+        P.order = front ? 0.0 : turns + (crossed ? 1.0 : 0.0);
+        ref = 0.018 * ((uCam.z < 0.0) == (mod(P.order, 2.0) > 0.5) ? 1.0 : -1.0);
+        P.p = spin2(mix(y.n.xy / y.u, z.n.xy / z.u, t0), y.psi); vec3 k = y.dn * y.u - y.n * y.du; P.k = normalize(vec3(spin2(k.xy, y.psi), k.z));
+      }
+      P.len = path + t1 * h - from;
+    }
+    // The gas that hides what lies behind it sits on the near side of the midplane. A ray that grazes the
+    // disk in front of the hole may only cross far behind it, which says nothing about the gas it has met first.
+    if (inside && P.cut < 0.5 && !(front && (path + h - from) * speed > 1.3) && (y.n.z - ref) * (z.n.z - ref) < 0.0) {
+      float t = (y.n.z - ref) / (y.n.z - z.n.z);
+      float f = y.n.z - ref + t * h * (y.dn.z + 0.5 * t * h * accN(y.n).z);      // one Newton refinement
+      t = clamp(t - f / (h * y.dn.z + 1e-9 * sign(y.dn.z)), 0.0, 1.0);
+      float w = t * h, u = y.u + w * (y.du + 0.5 * w * accU(y.u)), c = mix(y.psi, z.psi, t);
+      vec3 n = y.n + w * (y.dn + 0.5 * w * accN(y.n)), k = mix(y.dn, z.dn, t) * u - n * mix(y.du, z.du, t);
+      P.p = spin2(n.xy / u, c); P.k = normalize(vec3(spin2(k.xy, c), k.z)); P.cut = 1.0; P.climb = abs(mix(y.dn.z, z.dn.z, t));
+    }
+    if (z.u <= 0.0) {
+      float t = y.u / (y.u - z.u), w = t * h;
+      float f = y.u + w * (y.du + 0.5 * w * accU(y.u));
+      w = clamp(w - f / y.du, 0.0, h);
+      // a full step up to that point keeps the celestial map smooth where the number of steps changes
+      State e = y; advance(e, w);
+      vec3 n = e.n - e.dn * (e.u / e.du);
+      n.xy = spin2(n.xy, e.psi + uCam.w);
+      R.dir = normalize(n); R.fate = 1.0; break;
+    }
+    if (z.u > uUh) { R.fate = 2.0; break; }
+    if (y.n.z * z.n.z < 0.0) turns += 1.0;
+    path += h;
+    y = z;
+  }
+  if (inside) keep(R, P, m);
+}
+
+// Interleaved gradient noise (Jimenez 2014): neighboring pixels cover the unit interval evenly,
+// so the temporal filter sees a stable mean in every 3x3 window. The pattern jumps at random from
+// frame to frame; a regular shift would travel along with some of the gas and stay visible in it.
+uniform vec2 uShift;
+float dither(vec2 p) { return fract(52.9829189 * fract(dot(p + uShift, vec2(0.06711056, 0.00583715)))); }
+
+
+// Next to the critical curve the higher images are far thinner than a pixel. The main pass leaves them
+// out there and a second pass, which only covers a narrow strip along the curve, averages them over
+// the width of the pixel. d: signed distance to the curve in pixels. The border lies in the gap outside
+// the second image and dissolves gradually, by a noise of its own.
+bool fringe(float d) { return d > -0.8 && d < uRim * (1.0 + 0.3 * dither(gl_FragCoord.yx + 17.0)); }
+
+#ifdef TAPS
+uniform sampler2D uPos;  // what the main pass has found at this pixel
+void main() {
+  State y; float E, noise = dither(gl_FragCoord.xy), open = 0.0;
+  vec2 at = gl_FragCoord.xy + uJitter;
+  float b = aim(at, y, E);
+  vec2 slope = vec2(dFdx(b), dFdy(b));
+  float d = -b / (length(slope) + 1e-9);
+  // and nothing to do behind dense gas
+  if (!fringe(d) || texelFetch(uPos, ivec2(gl_FragCoord.xy), 0).w > 2500.0 * (abs(d) + 0.05)) discard;
+  vec3 sum = vec3(0.0);
+  int taps = d < 1.3 ? TAPS : d < 3.0 ? TAPS / 2 + 1 : d < uRim ? 3 : 2;      // the closer, the thinner
+  for (int i = 0; i < taps; i++) {
+    Ray Q; vec3 c = vec3(0.0), t = vec3(1.0); float q = fract(noise + 0.618034 * float(i));
+    follow(at + slope / (length(slope) + 1e-12) * 1.4 * ((float(i) + q) / float(taps) - 0.5), Q);
+    if (Q.p0.on * Q.p0.order > 0.0) glimpse(Q.p0, Q.energy, c, t);
+    if (Q.p1.on * Q.p1.order > 0.0) glimpse(Q.p1, Q.energy, c, t);
+    if (Q.p2.on * Q.p2.order > 0.0) glimpse(Q.p2, Q.energy, c, t);
+    sum += c; open += Q.fate == 1.0 ? luma(t) : 0.0;
+  }
+  oColor = valid(vec4(sum, open) / float(taps));           // blended behind what the main pass has drawn
+}
+#else
+void main() {
+  Ray R;
+  follow(gl_FragCoord.xy + uJitter, R);
+  vec2 wide0 = vec2(bundle(R.p0, 16.0), 2.5), wide1 = vec2(bundle(R.p1, 60.0), 5.0), slope = vec2(dFdx(R.barrier), dFdy(R.barrier));
+  float noise = dither(gl_FragCoord.xy), best = 1e-5, seen, l, d = -R.barrier / (length(slope) + 1e-9);
+  bool rim = fringe(d);
+  vec3 C = vec3(0.0), Tr = vec3(1.0);
+  oPos = vec4(0.0);
+  if (R.p0.on > 0.0 && !(rim && R.p0.order > 0.5)) { shade(R.p0, wide0, noise, R.energy, C, Tr, l, seen); if (l > best) { best = l; oPos = vec4(R.p0.p, (1.0 + R.p0.order) * seen, 0.0); } }
+  float front = R.p0.order < 0.5 ? luma(Tr) : 1.0;
+  if (R.p1.on > 0.0 && !(rim && R.p1.order > 0.5) && Tr.r > 0.0) { shade(R.p1, wide1, noise, R.energy, C, Tr, l, seen); if (l > best) { best = l; oPos = vec4(R.p1.p, (1.0 + R.p1.order) * seen, 0.0); } }
+  if (!rim) {
+    if (R.p2.on > 0.0 && Tr.r > 0.0) glimpse(R.p2, R.energy, C, Tr);
+    if (R.fate != 1.0) Tr = vec3(0.0);
+  }
+  // the resolve treats the photon ring specially as long as it outshines the gas in front of it
+  oPos.w = (abs(d) + 0.05) / max(smoothstep(0.02, 0.25, front), 1e-6);
+  oColor = valid(vec4(C, luma(Tr)));
+  oDir = vec4(R.dir, R.fate == 1.0 ? 1.0 : 0.0);
+}
+#endif
+`,
+sky: `// Diffuse celestial sphere, rendered once per cube face.
+// rgb: integrated light of unresolved stars seen through dust   a: density of resolvable stars
+uniform mat3 uFace;      // columns: right, up, forward of the face
+uniform vec2 uRes;
+out vec4 o;
+
+float gnoise3(vec3 p, int seed) {
+  ivec3 i = ivec3(floor(p));
+  vec3 f = p - vec3(i), u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  float c[8];
+  for (int k = 0; k < 8; k++) {
+    ivec3 q = ivec3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+    vec3 g = vec3(pcg3d(uvec3(i + q) + uvec3(seed * 7919))) * (2.0 / 4294967296.0) - 1.0;
+    c[k] = dot(g, f - vec3(q));
+  }
+  return 1.15 * mix(mix(mix(c[0], c[1], u.x), mix(c[2], c[3], u.x), u.y), mix(mix(c[4], c[5], u.x), mix(c[6], c[7], u.x), u.y), u.z);
+}
+float fbm(vec3 p, int oct, float gain, int seed) {
+  float s = 0.0, a = 1.0, n = 0.0;
+  for (int k = 0; k < 10; k++) {
+    if (k >= oct) break;
+    s += a * gnoise3(p, seed + k); n += a;
+    p = p * 2.03 + 17.3; a *= gain;
+  }
+  return s / n;
+}
+float ridged(vec3 p, int oct, float gain, int seed) {
+  float s = 0.0, a = 1.0, n = 0.0, w = 1.0;
+  for (int k = 0; k < 10; k++) {
+    if (k >= oct) break;
+    float r = 1.0 - abs(gnoise3(p, seed + k)) * 1.9; r *= r;
+    s += a * r * w; n += a; w = clamp(r * 1.4, 0.0, 1.0);
+    p = p * 2.07 + 9.7; a *= gain;
+  }
+  return s / n;
+}
+void main() {
+  vec2 q = gl_FragCoord.xy / uRes * 2.0 - 1.0;
+  vec3 g = normalize(uFace * vec3(q, 1.0));   // galactic frame: x toward the center, z to the north pole
+  vec3 w = vec3(fbm(g * 2.1, 4, 0.5, 11), fbm(g * 2.1 + 31.0, 4, 0.5, 23), fbm(g * 2.1 + 67.0, 4, 0.5, 37));
+  float l = atan(g.y, g.x), b = asin(clamp(g.z, -1.0, 1.0)) + 0.055 * w.x;
+  float toward = 0.5 + 0.5 * cos(l);
+  float thin = exp(-abs(b) / mix(0.050, 0.088, toward));
+  float thick = exp(-abs(b) / mix(0.17, 0.30, toward));
+  float core = exp(-sqrt(sq(l / 0.34) + sq(b / 0.20)) * 1.5);
+
+  // star clouds and voids along the arms
+  float clouds = fbm(g * 5.0 + w * 1.2, 7, 0.56, 51);
+  float fine = fbm(g * 19.0 + w * 2.0, 6, 0.6, 71);
+  float arms = mix(0.34, 1.0, pow(toward, 1.3)) * (1.0 + 0.55 * sin(l * 3.0 + 1.1));
+  float stars = thin * arms * clamp(0.62 + 1.9 * clouds + 0.5 * fine, 0.03, 3.0) + 0.10 * thick * thick * (0.8 + 0.8 * clouds) + 1.5 * core * (1.0 + 0.5 * clouds);
+
+  // dust: branching lanes near the plane, drawn out into feathers at higher latitude
+  vec3 dw = g * 3.3 + 0.85 * vec3(fbm(g * 6.0, 5, 0.55, 91), fbm(g * 6.0 + 13.0, 5, 0.55, 97), fbm(g * 6.0 + 29.0, 5, 0.55, 103));
+  float lane = ridged(dw, 8, 0.58, 131);
+  float veil = fbm(dw * 2.4, 7, 0.6, 151);
+  float rift = exp(-sq((b - 0.018 - 0.05 * sin(l * 1.7 + 0.6)) / 0.040)) * smoothstep(-0.5, 0.5, cos(l - 0.35));
+  float dust = exp(-abs(b) / 0.105) * (2.6 * smoothstep(0.30, 0.86, lane + 0.30 * veil)) + 1.9 * rift * smoothstep(-0.20, 0.35, veil + 0.25);
+  vec3 ext = exp(-dust * vec3(0.90, 1.0, 1.10));
+
+  vec3 disk = vec3(0.56, 0.78, 1.18), old = vec3(1.0, 0.92, 0.82);
+  vec3 col = stars * mix(disk, old, clamp(1.4 * core + 0.10 * toward, 0.0, 1.0)) * ext;
+  // dust glows very faintly in reflected light; ionized hydrogen sits inside the arms
+  col += 0.020 * thin * vec3(0.40, 0.50, 0.66) * smoothstep(0.2, 1.4, dust);
+  float hii = pow(clamp(fbm(g * 8.0 + w * 2.5, 6, 0.6, 171) * 1.7 - 0.28, 0.0, 1.0), 2.0) * thin * arms;
+  col += hii * vec3(1.0, 0.34, 0.46) * 1.1 * ext.r;
+  // nothing in the sky is perfectly empty: zodiacal-level residual with large scale variation
+  col += vec3(0.0022, 0.0025, 0.0032) * (1.0 + 0.9 * w.y);
+  o = vec4(col, clamp(0.10 + 0.9 * thick * (0.7 + clouds) * ext.g + 0.9 * thin * ext.g * clamp(0.6 + 1.6 * clouds, 0.0, 2.0) + 0.8 * core * ext.g, 0.0, 3.0));
+}
+`,
+compose: `// Full-resolution sky seen through the lens, behind the resolved disk.
+// Far from the hole stars are unresolved points that keep the camera's point spread function and only
+// change in brightness, as in the ray-bundle method of James et al. 2015. Where the lens magnifies,
+// their images are drawn out along the direction of the magnification, which makes the lens visible.
+uniform sampler2D uDisk, uDir, uBody;
+uniform samplerCube uSky;
+uniform vec2 uRes, uTraceRes, uJitter;
+uniform mat3 uGal;       // world to galactic frame
+uniform vec3 uTurn;      // rotation of the camera around the hole during one exposure (world axes)
+uniform vec4 uLens;
+uniform vec4 uStar;      // flux gain, psf sigma in pixels, diffuse gain, galaxy gain
+uniform vec3 uArc;       // size of a star image before stretching, longest arc (pixels), color saturation
+uniform float uCrisp;    // sharpening of the disk
+out vec4 o;
+
+vec3 bodyColor(float T) { return texture(uBody, vec2(log2(clamp(T, 1000.0, 40000.0) / 1000.0) / log2(40.0), 0.5)).rgb; }
+
+mat3 faceBasis(vec3 d) { // columns: u axis, v axis, face normal
+  vec3 a = abs(d);
+  if (a.x >= a.y && a.x >= a.z) { float s = sign(d.x); return mat3(0, s, 0, 0, 0, 1, s, 0, 0); }
+  if (a.y >= a.z) { float s = sign(d.y); return mat3(-s, 0, 0, 0, 0, 1, 0, s, 0); }
+  float s = sign(d.z); return mat3(1, 0, 0, 0, s, 0, 0, 0, s);
+}
+vec4 iG;                    // inverse Gram matrix (xx, xy, yy) of the pixel footprint
+vec3 gDx, gDy;
+vec2 trail;                 // how far a star image moves during the exposure, in pixels
+vec2 along; float squash;   // direction in which the lens stretches, and how much shorter the profile is across than along
+vec2 toPixels(vec3 delta) {
+  float a = dot(delta, gDx), b = dot(delta, gDy);
+  return vec2(iG.x * a + iG.y * b, iG.y * a + iG.z * b);
+}
+
+// Stars and galaxies live in a grid, one to a cell. Looks up which of the neighboring cells can reach the pixel.
+struct Cells { ivec2 own, side; bvec3 need; };
+Cells cells(vec2 c, float reach) {
+  Cells o;
+  vec2 f = fract(c);
+  o.own = ivec2(floor(c)); o.side = ivec2(f.x < 0.5 ? -1 : 1, f.y < 0.5 ? -1 : 1);
+  bvec2 n = lessThan(min(f, 1.0 - f), vec2(reach));
+  o.need = bvec3(n.x, n.y, n.x && n.y);
+  return o;
+}
+
+vec3 starLayer(vec3 D, mat3 F, int face, vec2 uv, float N, int layer, float flux, float foot, float mu, float dens, float sig, float wing) {
+  float cell = 1.5708 / N;
+  float vis = smoothstep(0.62, 0.22, 3.0 * sig * foot / cell);
+  if (vis <= 0.0) return vec3(0.0);
+  vec2 c = (uv * 0.5 + 0.5) * N;
+  vec3 sum = vec3(0.0);
+  // Images next to a critical curve race along it. A real shutter would record that as an arc of
+  // light, so each star is spread over the path it covers during the exposure.
+  float len = length(trail), most = 0.55 * cell / foot;
+  vec2 half2 = trail * (0.5 * min(1.0, most / max(len, 1e-4)));
+  len = min(len, most);
+  // hardly any pixel is touched by a star: decide that in cell coordinates, before the exact geometry
+  float near = 1.6 * (sqrt(wing) + 0.5 * len) * foot / cell;
+  Cells o = cells(c, near - 0.06); near *= near;
+  for (int k = 0; k < 4; k++) {
+    if (k > 0 && !o.need[k - 1]) continue;
+    ivec2 q = o.own + o.side * ivec2(k & 1, k >> 1);
+    if (q.x < 0 || q.y < 0 || q.x >= int(N) || q.y >= int(N)) continue;
+    uvec3 H = pcg3d(uvec3(q.x, q.y, face * 64 + layer));
+    vec3 h = vec3(H) * (1.0 / 4294967296.0);
+    vec2 e = vec2(q) + 0.06 + 0.88 * h.xy;
+    if (dot(e - c, e - c) > near) continue;
+    e = e / N * 2.0 - 1.0;
+    e = tan(e * 0.785398);
+    vec3 S = normalize(F * vec3(e, 1.0));
+    vec2 p = toPixels(S - D);
+    p -= along * dot(p, along) * (1.0 - squash);
+    p -= half2 * clamp(dot(p, half2) / max(dot(half2, half2), 1e-6), -1.0, 1.0);
+    float r2 = dot(p, p);
+    if (r2 > wing) continue;
+    vec3 g = vec3(pcg3d(H)) * (1.0 / 4294967296.0);
+    // brightness follows the Euclidean source count N(>F) ~ F^-3/2 within each layer
+    float f = flux * pow(1.0 - 0.872 * h.z, -0.6667);
+    f *= smoothstep(g.y * 1.15 - 0.15, g.y * 1.15 + 0.15, dens);
+    float a2 = sig * sig * 2.6;
+    float psf = 1.9 / (PI * a2 * (1.0 + 0.62 * len / sqrt(a2))) * pow(1.0 + r2 / a2, -2.9);
+    psf *= 1.0 - smoothstep(0.5 * wing, wing, r2);
+    float T = g.x < 0.62 ? mix(3000.0, 6400.0, g.x / 0.62) : mix(6400.0, 20000.0, sq((g.x - 0.62) / 0.38));
+    sum += pow(bodyColor(T), vec3(uArc.z)) * (f * psf);
+  }
+  return sum * vis * mu * squash;
+}
+
+vec3 galaxies(vec3 D, mat3 F, int face, vec2 uv, float foot) {
+  const float N = 13.0;
+  vec2 c = (uv * 0.5 + 0.5) * N;
+  vec3 sum = vec3(0.0);
+  Cells o = cells(c, 1.4 * 7.0 * (0.0052 + 0.35 * foot) * N / 1.5708 - 0.2);
+  for (int k = 0; k < 4; k++) {
+    if (k > 0 && !o.need[k - 1]) continue;
+    ivec2 q = o.own + o.side * ivec2(k & 1, k >> 1);
+    if (q.x < 0 || q.y < 0 || q.x >= int(N) || q.y >= int(N)) continue;
+    uvec3 H = pcg3d(uvec3(q.x, q.y, face * 64 + 41));
+    vec3 h = vec3(H) * (1.0 / 4294967296.0);
+    vec2 e = vec2(q) + 0.2 + 0.6 * h.xy;
+    if (length(e - c) * 1.5708 / N > 1.4 * 7.0 * (mix(0.0009, 0.0052, h.z * h.z * h.z) + 0.35 * foot)) continue;
+    vec3 g = vec3(pcg3d(H)) * (1.0 / 4294967296.0);
+    if (g.z > 0.62) continue;
+    e = tan((e / N * 2.0 - 1.0) * 0.785398);
+    vec3 S = normalize(F * vec3(e, 1.0));
+    vec3 dl = D - S;
+    vec2 t = vec2(dot(dl, F[0]), dot(dl, F[1]));
+    float a = g.x * TAU, size = mix(0.0009, 0.0052, h.z * h.z * h.z), q0 = mix(0.22, 1.0, g.y);
+    t = mat2(cos(a), -sin(a), sin(a), cos(a)) * t;
+    t.y /= q0;
+    float r = length(t) / (size + 0.35 * foot);
+    if (r > 7.0) continue;
+    float spiral = h.x > 0.45 ? 1.0 + 0.45 * sin(2.0 * atan(t.y, t.x) + 5.0 * log(r + 0.15)) * smoothstep(0.5, 1.6, r) : 1.0;
+    float body = exp(-1.9 * r) * spiral + 2.2 * exp(-7.0 * r);
+    sum += mix(vec3(1.0, 0.82, 0.62), vec3(0.74, 0.85, 1.0), g.x * smoothstep(0.2, 1.8, r)) * body * mix(0.05, 0.32, h.y * h.y) * smoothstep(7.0, 4.0, r) * sq(size / (size + 0.35 * foot));
+  }
+  return sum;
+}
+
+// Direction map and its derivatives from a plane fitted to 5x5 samples. Close to a critical curve
+// neighboring rays differ so little that rounding noise would show up as sparkle inside star images.
+void fitted(vec2 tp, ivec2 hi, inout vec3 D, inout vec3 X, inout vec3 Y) {
+  ivec2 c = ivec2(floor(tp + 0.5));
+  float s = 0.0, xx = 0.0, xy = 0.0, yy = 0.0; vec2 m = vec2(0.0);
+  vec3 d = vec3(0.0), x = vec3(0.0), y = vec3(0.0);
+  for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
+    ivec2 q = c + ivec2(i, j);
+    vec4 t = texelFetch(uDir, clamp(q, ivec2(0), hi), 0);
+    if (t.w < 0.5) return;
+    vec2 e = vec2(q) - tp; float w = exp(-0.36 * dot(e, e));
+    vec3 v = (t.xyz - D) * w;       // relative to the first estimate, which keeps all digits
+    s += w; m += w * e; xx += w * e.x * e.x; xy += w * e.x * e.y; yy += w * e.y * e.y;
+    d += v; x += v * e.x; y += v * e.y;
+  }
+  m /= s; d /= s; xx -= s * m.x * m.x; xy -= s * m.x * m.y; yy -= s * m.y * m.y;
+  x -= s * m.x * d; y -= s * m.y * d;
+  float det = xx * yy - xy * xy;
+  X = (x * yy - y * xy) / det; Y = (y * xx - x * xy) / det;
+  D = normalize(D + d - X * m.x - Y * m.y);
+}
+void main() {
+  ivec2 ip = ivec2(gl_FragCoord.xy);
+  vec4 disk = texelFetch(uDisk, ip, 0);
+  // gives back the edge that the temporal filter has softened, without ever leaving the range of the neighbors
+  ivec2 end = ivec2(uRes) - 1;
+  vec3 L = texelFetch(uDisk, max(ip - ivec2(1, 0), ivec2(0)), 0).rgb, Q = texelFetch(uDisk, min(ip + ivec2(1, 0), end), 0).rgb;
+  vec3 B = texelFetch(uDisk, max(ip - ivec2(0, 1), ivec2(0)), 0).rgb, A = texelFetch(uDisk, min(ip + ivec2(0, 1), end), 0).rgb;
+  disk.rgb = clamp(disk.rgb + uCrisp * (disk.rgb - 0.25 * (L + Q + B + A)), min(disk.rgb, min(min(L, Q), min(B, A))), max(disk.rgb, max(max(L, Q), max(B, A))));
+  vec3 sky = vec3(0.0);
+  if (disk.a > 0.002) {
+    vec2 ratio = uTraceRes / uRes;
+    vec2 tp = gl_FragCoord.xy * ratio - uJitter - 0.5;
+    ivec2 hi = ivec2(uTraceRes) - 1, i0 = clamp(ivec2(floor(tp)), ivec2(0), hi - 1);
+    vec2 f = tp - vec2(i0);      // extrapolates linearly in the outermost half pixel
+    vec4 a = texelFetch(uDir, clamp(i0, ivec2(0), hi), 0), b = texelFetch(uDir, clamp(i0 + ivec2(1, 0), ivec2(0), hi), 0);
+    vec4 c = texelFetch(uDir, clamp(i0 + ivec2(0, 1), ivec2(0), hi), 0), d = texelFetch(uDir, clamp(i0 + ivec2(1, 1), ivec2(0), hi), 0);
+    float all4 = a.w * b.w * c.w * d.w;
+    vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y) * vec4(a.w, b.w, c.w, d.w);
+    float ws = w.x + w.y + w.z + w.w;
+    if (ws > 1e-3) {
+      vec3 D = normalize(a.xyz * w.x + b.xyz * w.y + c.xyz * w.z + d.xyz * w.w);
+      gDx = mix(b.xyz - a.xyz, d.xyz - c.xyz, f.y); gDy = mix(c.xyz - a.xyz, d.xyz - b.xyz, f.x);
+      // determinant of the map against that of an undeflected pixel
+      float even = sq(4.0 * uLens.x * uLens.y / (uTraceRes.x * uTraceRes.y)), now = dot(gDx, gDx) * dot(gDy, gDy) - sq(dot(gDx, gDy));
+      if (now < 0.2 * even) fitted(tp, hi, D, gDx, gDy);
+      vec3 sweep = uGal * cross(uTurn, D);
+      D = uGal * D; gDx = uGal * gDx * ratio.x; gDy = uGal * gDy * ratio.y;
+      float xx = dot(gDx, gDx), xy = dot(gDx, gDy), yy = dot(gDy, gDy);
+      float foot = sqrt(xx + yy);
+      sky = (all4 > 0.5 && foot < 0.3 ? textureGrad(uSky, D, gDx, gDy) : textureLod(uSky, D, 5.0)).rgb * uStar.z;
+      if (all4 > 0.5) {
+        float det = max(xx * yy - xy * xy, 1e-22);
+        vec2 ndc = gl_FragCoord.xy / uRes * 2.0 - 1.0;
+        float c2 = 1.0 / (1.0 + dot(ndc * uLens.xy + uLens.zw, ndc * uLens.xy + uLens.zw));
+        float solid = 4.0 * uLens.x * uLens.y / (uRes.x * uRes.y) * c2 * sqrt(c2);
+        float mu = min(solid / sqrt(det), 24.0);
+        // the inverse only needs to stay finite on critical curves, where one direction degenerates
+        float id = 1.0 / max(xx * yy - xy * xy, 1e-7 * sq(xx + yy));
+        iG = vec4(yy * id, -xy * id, xx * id, 0.0);
+        trail = toPixels(sweep);
+        // eigenvector and eigenvalue of the magnification matrix, relative to the undeflected sky
+        vec3 M = iG.xyz * solid; float half_ = 0.5 * (M.x + M.z), dif = sqrt(max(0.25 * sq(M.x - M.z) + M.y * M.y, 0.0)), big = half_ + dif;
+        along = abs(M.y) > 1e-5 * big ? normalize(vec2(M.y, big - M.x)) : M.x > M.z ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+        squash = uStar.y / min(sqrt(sq(uStar.y) + sq(uArc.x) * max(big - 1.0, 0.0)), uArc.y);
+        mu *= smoothstep(0.08, 0.6, mu);      // squeezed stars would only read as specks of noise
+        float dens = textureLod(uSky, D, 2.0).a;
+        mat3 F = faceBasis(D);
+        vec3 n = F[2];
+        int face = int(dot(abs(n), vec3(0.0, 1.0, 2.0)) + 0.5) * 2 + (dot(n, vec3(1.0)) > 0.0 ? 1 : 0);
+        vec2 uv = atan(vec2(dot(D, F[0]), dot(D, F[1])) / dot(D, n)) * 1.273240;
+        float sg = uStar.y;
+        vec3 st = starLayer(D, F, face, uv, 9.0, 0, 430.0, foot, mu, 2.0, sg * 1.22, 190.0 * sg * sg);
+        st += starLayer(D, F, face, uv, 26.0, 1, 86.0, foot, mu, 1.2, sg * 1.08, 90.0 * sg * sg);
+        st += starLayer(D, F, face, uv, 74.0, 2, 21.0, foot, mu, 0.28 + dens, sg, 30.0 * sg * sg);
+        st += starLayer(D, F, face, uv, 210.0, 3, 7.5, foot, mu, 0.10 + dens, sg, 14.0 * sg * sg);
+#ifndef FEW_STARS
+        st += starLayer(D, F, face, uv, 560.0, 4, 3.1, foot, mu, dens - 0.08, sg * 0.94, 9.0 * sg * sg);
+#endif
+        sky += st * uStar.x;
+        sky += galaxies(D, F, face, uv, foot) * uStar.w * (1.0 - clamp(dens, 0.0, 1.0) * 0.85);
+      }
+      sky *= ws;
+    }
+  }
+  o = valid(vec4(disk.rgb + sky * disk.a, 1.0));
+}
+`,
+taa: `// Temporal resolve of the disk layer. The motion of a pixel is found in curved space: the gas
+// seen here at (x, y) in the orbital plane is rotated back by its own orbital motion, and the
+// previous frame's ray map tells at which pixel that parcel of gas was seen.
+uniform sampler2D uCur, uHist, uPos, uPosPrev;
+uniform vec2 uRes, uTraceRes, uJitter, uJitterPrev;
+uniform vec4 uMove;      // dt in M, camera azimuth change, history valid, camera sweep in pixels
+uniform float uSpin, uReach;   // uReach: farthest the gas can really move across the screen in one frame
+out vec4 o;
+
+vec3 toY(vec3 c) { return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * (c.r - c.b), -0.25 * c.r + 0.5 * c.g - 0.25 * c.b); }
+vec3 fromY(vec3 c) { float t = c.x - c.z; return vec3(t + c.y, c.x + c.z, t - c.y); }
+vec4 enc(vec4 c) { c.rgb = toY(max(c.rgb, 0.0)); c.rgb /= 1.0 + c.x; return c; }
+vec4 dec(vec4 c) { c.rgb /= max(1.0 - c.x, 1e-3); return vec4(max(fromY(c.rgb), 0.0), c.a); }
+
+vec4 history(vec2 p) { // Catmull-Rom in five bilinear taps
+  vec2 c = floor(p - 0.5) + 0.5, f = p - c;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2, t0 = (c - 1.0) / uRes, t3 = (c + 2.0) / uRes, t12 = (c + w2 / w12) / uRes;
+  vec4 r = textureLod(uHist, vec2(t12.x, t0.y), 0.0) * (w12.x * w0.y) + textureLod(uHist, vec2(t0.x, t12.y), 0.0) * (w0.x * w12.y)
+         + textureLod(uHist, t12, 0.0) * (w12.x * w12.y) + textureLod(uHist, vec2(t3.x, t12.y), 0.0) * (w3.x * w12.y)
+         + textureLod(uHist, vec2(t12.x, t3.y), 0.0) * (w12.x * w3.y);
+  float w = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+  return max(r / w, 0.0);
+}
+void main() {
+  vec2 ratio = uTraceRes / uRes;
+  vec2 tp = gl_FragCoord.xy * ratio - uJitter;     // position in the jittered sample lattice
+  ivec2 ic = ivec2(floor(tp)), hi = ivec2(uTraceRes) - 1;
+  vec4 sum = vec4(0.0), m1 = vec4(0.0), m2 = vec4(0.0); float ws = 0.0, near = 0.0;
+  vec4 lo = vec4(1e9), up = vec4(-1e9);
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    ivec2 q = clamp(ic + ivec2(x, y), ivec2(0), hi);
+    vec4 c = enc(texelFetch(uCur, q, 0));
+    vec2 e = (vec2(ic + ivec2(x, y)) + 0.5 - tp) / ratio;
+    float w = exp(-1.9 * dot(e, e) * min(ratio.x * ratio.x * 1.6, 1.0));
+    near = max(near, exp(-1.1 * dot(e, e)));
+    sum += c * w; ws += w; m1 += c; m2 += c * c; lo = min(lo, c); up = max(up, c);
+  }
+  vec4 cur = sum / ws;
+  float still = smoothstep(1.2, 0.1, uMove.w);
+  if (uMove.z < 0.5) { o = dec(cur); return; }
+
+  vec2 mv = vec2(0.0); float sure = 0.0;     // 1 where the whole neighborhood shows one sheet of gas
+  vec4 P = texelFetch(uPos, clamp(ic, ivec2(0), hi), 0);
+  if (P.z > 0.5) {
+    vec4 R = texelFetch(uPos, clamp(ic + ivec2(1, 0), ivec2(0), hi), 0), L = texelFetch(uPos, clamp(ic - ivec2(1, 0), ivec2(0), hi), 0);
+    vec4 U = texelFetch(uPos, clamp(ic + ivec2(0, 1), ivec2(0), hi), 0), D = texelFetch(uPos, clamp(ic - ivec2(0, 1), ivec2(0), hi), 0);
+    bvec4 ok = equal(vec4(R.z, L.z, U.z, D.z), vec4(P.z));
+    sure = all(ok) ? 1.0 : 0.0;
+    vec2 jx = ok.x && ok.y ? 0.5 * (R.xy - L.xy) : ok.x ? R.xy - P.xy : P.xy - L.xy;
+    vec2 jy = ok.z && ok.w ? 0.5 * (U.xy - D.xy) : ok.z ? U.xy - P.xy : P.xy - D.xy;
+    float det = jx.x * jy.y - jx.y * jy.x;
+    if ((ok.x || ok.y) && (ok.z || ok.w) && abs(det) > 2e-3 * (dot(jx, jx) + dot(jy, jy)) + 1e-9) {
+      // orbital motion, and the camera's own azimuth, are exact rotations of the plane
+      float r = length(P.xy), an = uMove.y - uMove.x / (r * sqrt(r) + uSpin);
+      vec2 e = vec2(cos(an) * P.x - sin(an) * P.y, sin(an) * P.x + cos(an) * P.y) - P.xy;
+      vec2 m = vec2(e.x * jy.y - e.y * jy.x, jx.x * e.y - jx.y * e.x) / det;
+      // seen edge-on the plane's map degenerates; a motion faster than any orbit is a numerical ghost
+      m *= smoothstep(1.0, 0.7, length(m) / (uReach * ratio.y));
+      if (uMove.w > 0.02) {      // latitude or distance changed: compare with the previous ray map
+        vec2 at = round(m);
+        vec4 Q = texelFetch(uPosPrev, clamp(ic + ivec2(at), ivec2(0), hi), 0);
+        if (Q.z == P.z) {
+          vec2 g = P.xy + e - Q.xy;
+          vec2 c = at + vec2(g.x * jy.y - g.y * jy.x, jx.x * g.y - jx.y * g.x) / det + uJitterPrev - uJitter - m;
+          float cl = length(c), most = uMove.w * ratio.y * 1.6 + 0.3;
+          m += cl > most ? c * (most / cl) : c;
+        }
+      }
+      // next to the critical curve the map is singular; the ring itself stands still
+      mv = m / ratio * smoothstep(2.0, 6.0, P.w);
+    }
+  }
+  vec2 hp = gl_FragCoord.xy + mv;
+  float inside = all(greaterThan(hp, vec2(0.0))) && all(lessThan(hp, uRes)) ? 1.0 : 0.0;
+  vec4 h = enc(history(hp));
+  vec4 mu = m1 / 9.0, sd = sqrt(max(m2 / 9.0 - mu * mu, 0.0));
+  // A line thinner than a pixel drops out of some jittered frames; clipping would erase it from the
+  // history each time. Near the critical curve the history is therefore trusted while the view is steady.
+  float ring = smoothstep(4.5, 2.0, P.w) * still;
+  cur = mix(cur, 0.45 * cur + 0.55 * m1 / 9.0, 0.6 * ring);
+  // Gas that races past a close camera leaves the filter no time to converge. A shutter would blur it
+  // anyway, and the sampling pattern averages out over 3x3 pixels.
+  cur = mix(cur, m1 / 9.0, 0.8 * smoothstep(0.6, 2.5, length(mv)));
+  vec4 a = mix(max(mu - 1.35 * sd, lo), mu - 6.0 * sd - 0.05, ring), b = mix(min(mu + 1.35 * sd, up), mu + 6.0 * sd + 0.05, ring);
+  // clip toward the mean instead of clamping, so colors do not collect in box corners
+  vec3 cen = 0.5 * (a.rgb + b.rgb), ext = 0.5 * (b.rgb - a.rgb) + 1e-4, v = h.rgb - cen, t = abs(v / ext);
+  float tm = max(t.x, max(t.y, t.z));
+  // While the view is steady the history of tracked gas is exact, and what falls outside the box is mostly
+  // a thin sheet that the few samples of this frame have missed: give in slowly.
+  if (tm > 1.0) h.rgb = cen + v * mix(1.0, 1.0 / tm, 1.0 - 0.8 * still * sure);
+  h.a = clamp(h.a, a.a - 1e-3, b.a + 1e-3);
+  float k = clamp(0.085 * near + 0.02 * min(length(mv), 3.0), 0.02, 1.0) * mix(1.0, 0.32, ring);
+  o = valid(dec(mix(cur, h, (1.0 - k) * inside)));
+}
+`,
+down: `// 13-tap downsample; the first level weights by inverse luminance so single hot pixels cannot sparkle.
+uniform sampler2D uSrc; uniform vec2 uTexel; uniform vec2 uUv; uniform float uFirst;
+out vec4 o;
+vec4 S(vec2 p, float x, float y) { return textureLod(uSrc, clamp(p + vec2(x, y) * uTexel, uTexel * 0.5, vec2(1.0) - uTexel * 0.5), 0.0); }
+vec4 box(vec4 a, vec4 b, vec4 c, vec4 d) {
+  if (uFirst < 0.5) return 0.25 * (a + b + c + d);
+  vec4 w = 1.0 / (1.0 + vec4(luma(a.rgb), luma(b.rgb), luma(c.rgb), luma(d.rgb)));
+  return (a * w.x + b * w.y + c * w.z + d * w.w) / dot(w, vec4(1.0));
+}
+void main() {
+  vec2 p = gl_FragCoord.xy * uUv;
+  vec4 a = S(p, -2., 2.), b = S(p, 0., 2.), c = S(p, 2., 2.), d = S(p, -2., 0.), e = S(p, 0., 0.), f = S(p, 2., 0.);
+  vec4 g = S(p, -2., -2.), h = S(p, 0., -2.), i = S(p, 2., -2.), j = S(p, -1., 1.), k = S(p, 1., 1.), l = S(p, -1., -1.), m = S(p, 1., -1.);
+  o = 0.5 * box(j, k, l, m) + 0.125 * (box(a, b, d, e) + box(b, c, e, f) + box(d, e, g, h) + box(e, f, h, i));
+}
+`,
+up: `uniform sampler2D uSrc, uLow; uniform vec2 uTexel, uUv; uniform vec2 uMix; // own weight, lower weight
+out vec4 o;
+void main() {
+  vec2 p = gl_FragCoord.xy * uUv, t = uTexel;
+  vec4 s = textureLod(uLow, p, 0.0) * 4.0;
+  s += 2.0 * (textureLod(uLow, p + vec2(t.x, 0.), 0.) + textureLod(uLow, p - vec2(t.x, 0.), 0.) + textureLod(uLow, p + vec2(0., t.y), 0.) + textureLod(uLow, p - vec2(0., t.y), 0.));
+  s += textureLod(uLow, p + t, 0.) + textureLod(uLow, p - t, 0.) + textureLod(uLow, p + vec2(t.x, -t.y), 0.) + textureLod(uLow, p + vec2(-t.x, t.y), 0.);
+  o = texelFetch(uSrc, ivec2(gl_FragCoord.xy), 0) * uMix.x + s * (uMix.y / 16.0);
+}
+`,
+final: `// Optics, exposure, film response, display encoding.
+uniform sampler2D uHdr, uGlare;
+uniform vec2 uRes;
+uniform vec4 uFilm;      // exposure, glare fraction, grain, fade
+uniform vec2 uTone;      // saturation, contrast
+flat in float vExposure;
+uniform float uSeed;
+out vec4 o;
+
+// AgX (Sobotka; polynomial fit by Wrensch): bright light loses its color gradually, as on film, so
+// the disk runs from white through cream into gold without a border anywhere.
+vec3 contrast(vec3 x) {
+  vec3 x2 = x * x, x4 = x2 * x2;
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+vec3 film(vec3 v) {
+  const mat3 into = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051, 0.0784335999999992, 0.878468636469772, 0.0784336, 0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+  const mat3 back = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438, -0.0980208811401368, 1.15190312990417, -0.0980434501171241, -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+  v = contrast(clamp((log2(max(into * v, 1e-10)) + 12.47393) / 16.5, 0.0, 1.0));
+  float l = luma(v);
+  return clamp(back * pow(max(l + uTone.x * (v - l), 0.0), vec3(uTone.y)), 0.0, 1.0);
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / uRes;
+  vec3 c = texelFetch(uHdr, ivec2(gl_FragCoord.xy), 0).rgb;
+  vec3 g = textureLod(uGlare, uv, 0.0).rgb;
+  c = mix(c, g, uFilm.y) * vExposure;
+  vec2 q = (uv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+  c *= 1.0 / sq(1.0 + 0.16 * dot(q, q));           // natural cos^4 falloff of a long lens
+  c = film(c) * uFilm.w;
+  // triangular dither hides 8-bit steps in the darkest gradients
+  vec3 n = hash3(ivec3(gl_FragCoord.xy, int(uSeed))) + hash3(ivec3(gl_FragCoord.yx, int(uSeed) + 77)) - 1.0;
+  float l = luma(c);
+  o = vec4(c + n * (1.0 + uFilm.z * smoothstep(0.0, 0.25, l)) / 255.0, 1.0);
+}
+`
+   };
+  const FULL = '#version 300 es\n';
+  function shader(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    return s;
+  }
+  function program(name, defines = '', vert = 'quadVert') {
+    const p = gl.createProgram();
+    const vs = shader(gl.VERTEX_SHADER, FULL + SRC[vert]);
+    const fs = shader(gl.FRAGMENT_SHADER, FULL + defines + SRC.common + SRC[name]);
+    gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
+    return { p, vs, fs, name, u: null };
+  }
+  function ready(pr) {                // resolves uniforms on first use, after linking has finished
+    if (pr.u) return pr;
+    if (!gl.getProgramParameter(pr.p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(pr.name + ': ' + (gl.getShaderInfoLog(pr.fs) || gl.getProgramInfoLog(pr.p)));
+    pr.u = {};
+    const n = gl.getProgramParameter(pr.p, gl.ACTIVE_UNIFORMS);
+    let unit = 0;
+    for (let i = 0; i < n; i++) {
+      const a = gl.getActiveUniform(pr.p, i), key = a.name.replace('[0]', '');
+      pr.u[key] = { loc: gl.getUniformLocation(pr.p, a.name), type: a.type, unit: a.type === gl.SAMPLER_2D || a.type === gl.SAMPLER_3D || a.type === gl.SAMPLER_CUBE ? unit++ : -1 };
+    }
+    return pr;
+  }
+  function draw(pr, target, w, h, uniforms, strip = 0) {
+    ready(pr);
+    gl.useProgram(pr.p);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.viewport(0, 0, w, h);
+    for (const k in uniforms) {
+      const u = pr.u[k], v = uniforms[k];
+      if (!u) continue;
+      switch (u.type) {
+        case gl.FLOAT: gl.uniform1f(u.loc, v); break;
+        case gl.FLOAT_VEC3: gl.uniform3fv(u.loc, v); break;
+        case gl.FLOAT_VEC2: gl.uniform2fv(u.loc, v); break;
+        case gl.FLOAT_VEC4: gl.uniform4fv(u.loc, v); break;
+        case gl.FLOAT_MAT3: gl.uniformMatrix3fv(u.loc, false, v); break;
+        default:
+          gl.activeTexture(gl.TEXTURE0 + u.unit);
+          gl.bindTexture(u.type === gl.SAMPLER_CUBE ? gl.TEXTURE_CUBE_MAP : u.type === gl.SAMPLER_3D ? gl.TEXTURE_3D : gl.TEXTURE_2D, v);
+          gl.uniform1i(u.loc, u.unit);
+      }
+    }
+    if (strip) { gl.bindVertexArray(R.edge); gl.drawArrays(gl.TRIANGLE_STRIP, 0, strip); gl.bindVertexArray(R.vao); }
+    else gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function texture(w, h, fmt, { mips = false, filter = gl.LINEAR, wrapS = gl.CLAMP_TO_EDGE, wrapT = gl.CLAMP_TO_EDGE, aniso = 0 } = {}) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, mips ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1, fmt, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapS);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapT);
+    if (aniso && R.aniso) gl.texParameterf(gl.TEXTURE_2D, R.aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(aniso, R.maxAniso));
+    return t;
+  }
+  function solid(w, h, d, fmt, levels, wrapS, wrapT, wrapR) {   // three-dimensional texture
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_3D, t);
+    gl.texStorage3D(gl.TEXTURE_3D, levels, fmt, w, h, d);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, wrapS], [gl.TEXTURE_WRAP_T, wrapT], [gl.TEXTURE_WRAP_R, wrapR]]) gl.texParameteri(gl.TEXTURE_3D, k, v);
+    return t;
+  }
+  function layers(tex, first, count, level = 0) {               // framebuffer over consecutive layers of a solid
+    const f = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    for (let i = 0; i < count; i++) gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, tex, level, first + i);
+    gl.drawBuffers(Array.from({ length: count }, (_, i) => gl.COLOR_ATTACHMENT0 + i));
+    return f;
+  }
+  // Mip chain of a solid, filled by draw calls. Several OpenGL drivers run generateMipmap for
+  // three-dimensional textures on the CPU, which would freeze the picture for a quarter of a second.
+  function mipChain(t, w, h, d, levels) {
+    const steps = [];
+    for (let l = 1; l < levels; l++) {
+      w = Math.max(1, w >> 1); h = Math.max(1, h >> 1); d = Math.max(1, d >> 1);
+      for (let k = 0; k < d; k += 4) steps.push({ f: layers(t, k, Math.min(4, d - k), l), l, size: [w, h, d], k });
+    }
+    return { t, steps, levels };
+  }
+  function fillMips({ t, steps, levels }) {
+    const range = (a, b) => { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, t); gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_BASE_LEVEL, a); gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAX_LEVEL, b); };
+    for (const s of steps) { range(s.l - 1, s.l - 1); draw(R.prog.mip, s.f, s.size[0], s.size[1], { uSrc: t, uSize: s.size, uFirst: s.k }); }
+    range(0, levels - 1);
+  }
+  function target(...tex) {
+    const f = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    tex.forEach((t, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0));
+    gl.drawBuffers(tex.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+    return f;
+  }
+
+  // ---- Black-body colors -------------------------------------------------------------------------
+  // Planck spectra integrated against the CIE 1931 observer (Wyman, Sloan & Shirley 2013 fits),
+  // converted to linear Rec. 709 and normalized to unit luminance.
+  function bodyTable(n) {
+    const g = (x, m, a, b) => Math.exp(-0.5 * ((x - m) * (x < m ? a : b)) ** 2);
+    const out = new Float32Array(n * 4);
+    for (let i = 0; i < n; i++) {
+      const T = 1000 * 40 ** (i / (n - 1));
+      let X = 0, Y = 0, Z = 0;
+      for (let w = 380; w <= 780; w += 5) {
+        const B = 1 / (w ** 5 * (Math.exp(1.4387769e7 / (w * T)) - 1)) * 1e15;
+        X += B * (0.362 * g(w, 442.0, 0.0624, 0.0374) + 1.056 * g(w, 599.8, 0.0264, 0.0323) - 0.065 * g(w, 501.1, 0.0490, 0.0382));
+        Y += B * (0.821 * g(w, 568.8, 0.0213, 0.0247) + 0.286 * g(w, 530.9, 0.0613, 0.0322));
+        Z += B * (1.217 * g(w, 437.0, 0.0845, 0.0278) + 0.681 * g(w, 459.0, 0.0385, 0.0725));
+      }
+      X /= Y; Z /= Y;
+      let c = [3.2406 * X - 1.5372 - 0.4986 * Z, -0.9689 * X + 1.8758 + 0.0415 * Z, 0.0557 * X - 0.2040 + 1.0570 * Z];
+      c = c.map((v) => Math.max(v, 0.0));
+      const l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+      out.set([c[0] / l, c[1] / l, c[2] / l, 1], i * 4);
+    }
+    return out;
+  }
+
+  // ---- Radial profile of the disk ------------------------------------------------------------------
+  // By ln r: scale height (z/r), temperature and source strength (logarithms, relative to the inner
+  // edge), extinction. The heat follows a thin disk around a rotating hole (Novikov & Thorne 1973), but
+  // the gas stays hot right down to the innermost stable orbit, where the torus is puffed up.
+  function isco(a) {
+    const z1 = 1 + Math.cbrt(1 - a * a) * (Math.cbrt(1 + a) + Math.cbrt(1 - a)), z2 = Math.sqrt(3 * a * a + z1 * z1);
+    return 3 + z2 - Math.sqrt((3 - z1) * (3 + z1 + 2 * z2));
+  }
+  function radialTable(n) {
+    const out = new Float32Array(n * 4), i0 = isco(look.spin), o0 = look.rOut;
+    for (let i = 0; i < n; i++) {
+      const r = Math.exp(S0 + (S1 - S0) * (i + 0.5) / n), u = clamp((r - i0) / (o0 - i0), 0, 1), x = Math.max(r / i0, 1);
+      const height = 0.017 + 0.032 * u ** 1.15 + 0.026 * Math.exp(-(r - i0) / (0.95 * i0));
+      let heat = x ** -0.72 * Math.max(1 - x ** -0.5, 0) ** 0.25 / 0.4924;
+      heat = clamp(Math.max(heat, 0.88 * (1 - smooth(0.88 * i0, 1.48 * i0, r))), 1e-3, 1.15);
+      const edge = smooth(0.82 * i0, 1.16 * i0, r), plunge = 0.22 * clamp((r - look.rDeep) / (0.82 * i0 - look.rDeep), 0, 1) * (1 - edge);
+      out.set([height, look.heatT * Math.log(heat), look.heatL * Math.log(heat) + 0.32 * Math.log(r / i0), look.dens * (i0 / r) ** 1.12 * (edge + plunge)], i * 4);
+    }
+    return out;
+  }
+
+  // ---- Resources -----------------------------------------------------------------------------------
+  function init() {
+    gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
+    if (!gl) return false;
+    if (gl.isContextLost()) return true;              // the restore event starts over
+    const full = gl.getExtension('EXT_color_buffer_float');
+    if (!full && !gl.getExtension('EXT_color_buffer_half_float')) return false;
+    gl.getExtension('OES_texture_float_linear');
+    R = { wide: full ? gl.RGBA32F : gl.RGBA16F, aniso: gl.getExtension('EXT_texture_filter_anisotropic'), parallel: gl.getExtension('KHR_parallel_shader_compile') };
+    R.maxAniso = R.aniso ? gl.getParameter(R.aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) : 1;
+    R.vao = gl.createVertexArray(); gl.bindVertexArray(R.vao);
+    gl.disable(gl.DITHER);
+    R.prog = {};
+    R.prog.noise = program('noise');
+    return true;
+  }
+  // Sizes and shader limits for strong, modest and weak GPUs. Chosen once at startup from a short
+  // measurement; the running resolution is then tuned continuously.
+  const TIERS = [
+    { noise: 128, fibers: 96, vol: [1024, 768, 32], rows: 8, sky: 1024, steps: 90, gas: 40, taps: 8, angle: 0.15, pixels: 8.3e6 },
+    { noise: 96, fibers: 64, vol: [768, 512, 24], rows: 2, sky: 512, steps: 80, gas: 26, taps: 8, angle: 0.16, pixels: 3.7e6 },
+    { noise: 64, fibers: 48, vol: [512, 320, 16], rows: 2, sky: 256, steps: 64, gas: 16, taps: 6, angle: 0.20, few: 1, pixels: 1.6e6 },
+  ];
+  let quality = TIERS[0];
+  function chooseTier() {
+    const probe = texture(1024, 1024, gl.RGBA8), fb = target(probe), px = new Uint8Array(4);
+    const run = (n) => { const t = performance.now(); for (let i = 0; i < n; i++) draw(R.prog.noise, fb, 1024, 1024, { uRes: [1024, 1024], uZ: 0.3 }); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); return performance.now() - t; };
+    run(1);                                             // first use pays for driver warm-up
+    const one = Math.min(run(1), run(1)), cost = one > 12 ? one : Math.max(0.01, (run(5) - one) / 4);
+    gl.deleteFramebuffer(fb); gl.deleteTexture(probe);
+    const phone = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 820;
+    let t = cost < 2.5 ? 0 : cost < 10 ? 1 : 2;
+    if (phone) t = Math.max(t, 1);
+    R.cost = cost; R.tier = t; quality = phone ? { ...TIERS[t], pixels: 1.6e6 } : TIERS[t]; scale = [0.85, 0.62, 0.45][t];
+  }
+  function allocate() {
+    const q = quality;
+    const defs = `#define MAX_STEPS ${q.steps}\n#define MAX_GAS ${q.gas}\n` + (q.few ? '#define FEW_STARS\n' : '');
+    for (const n of ['fiber', 'mip', 'volume', 'trace', 'sky', 'compose', 'taa', 'down', 'up']) R.prog[n] = program(n, defs + `#define STEP_ANGLE ${q.angle}\n`);
+    R.prog.final = program('final', '', 'finalVert');
+    R.prog.edge = program('trace', defs + `#define STEP_ANGLE 0.20\n#define TAPS ${q.taps}\n`, 'edgeVert');
+    R.noise = solid(q.noise, q.noise, q.noise, gl.RGBA8, 5, gl.REPEAT, gl.REPEAT, gl.REPEAT);
+    R.fibers = solid(q.fibers, q.fibers, q.fibers, gl.RG8, 5, gl.REPEAT, gl.REPEAT, gl.REPEAT);
+    R.volume = [0, 1].map(() => solid(...q.vol, gl.RGBA8, 6, gl.REPEAT, gl.CLAMP_TO_EDGE, gl.CLAMP_TO_EDGE));
+    R.volumeMips = R.volume.map((t) => mipChain(t, ...q.vol, 6));
+    R.volumeFb = R.volume.map((t) => Array.from({ length: q.vol[2] / 4 }, (_, k) => layers(t, 4 * k, 4)));
+    const curve = (n, data) => {                        // smooth function of one variable
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, n, 1, 0, gl.RGBA, gl.FLOAT, data);
+      for (const [a, b] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, a, b);
+      return t;
+    };
+    R.body = curve(512, bodyTable(512)); R.radial = curve(1024, radialTable(1024));
+    R.sky = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_CUBE_MAP, R.sky);
+    gl.texStorage2D(gl.TEXTURE_CUBE_MAP, Math.log2(q.sky) + 1, gl.RGBA16F, q.sky, q.sky);
+    gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    if (R.aniso) gl.texParameterf(gl.TEXTURE_CUBE_MAP, R.aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, R.maxAniso));
+    R.skyFb = gl.createFramebuffer();
+    gl.blendFuncSeparate(gl.DST_ALPHA, gl.ONE, gl.DST_ALPHA, gl.ZERO);          // adds light behind what is already there
+    R.edge = gl.createVertexArray(); R.edgeBuffer = gl.createBuffer();
+    gl.bindVertexArray(R.edge); gl.bindBuffer(gl.ARRAY_BUFFER, R.edgeBuffer);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(R.vao);
+  }
+
+  // cube face frames (right, up, forward) following the GL convention
+  const faces = [[0, 0, -1, 0, -1, 0, 1, 0, 0], [0, 0, 1, 0, -1, 0, -1, 0, 0], [1, 0, 0, 0, 0, 1, 0, 1, 0], [1, 0, 0, 0, 0, -1, 0, -1, 0], [1, 0, 0, 0, -1, 0, 0, 0, 1], [-1, 0, 0, 0, -1, 0, 0, 0, -1]];
+  const NOISE_STEPS = 8;
+  function buildStatic(step) {                          // returns true while there is more to do
+    const q = quality;
+    if (step < 6) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, R.skyFb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_X + step, R.sky, 0);
+      draw(R.prog.sky, R.skyFb, q.sky, q.sky, { uFace: faces[step], uRes: [q.sky, q.sky] });
+    } else if (step < 6 + NOISE_STEPS) {
+      for (let i = (step - 6) * q.noise / NOISE_STEPS, n = i + q.noise / NOISE_STEPS; i < n; i++) {
+        const f = layers(R.noise, i, 1);
+        draw(R.prog.noise, f, q.noise, q.noise, { uRes: [q.noise, q.noise], uZ: (i + 0.5) / q.noise });
+        gl.deleteFramebuffer(f);
+      }
+    } else {
+      gl.bindTexture(gl.TEXTURE_CUBE_MAP, R.sky); gl.generateMipmap(gl.TEXTURE_CUBE_MAP);
+      const finish = (t, n) => { const c = mipChain(t, n, n, n, 5); fillMips(c); c.steps.forEach((s) => gl.deleteFramebuffer(s.f)); };
+      for (let i = 0, n = q.fibers; i < n; i++) {
+        const f = layers(R.fibers, i, 1);
+        draw(R.prog.fiber, f, n, n, { uNoise: R.noise, uRes: [n, n], uZ: (i + 0.5) / n });
+        gl.deleteFramebuffer(f);
+      }
+      finish(R.noise, q.noise); finish(R.fibers, q.fibers);
+      return false;
+    }
+    return true;
+  }
+  // Galactic frame, oriented so that the band passes behind the hole in the opening shot.
+  function galactic() {
+    const lon = 180 + hero.gLon, lat = hero.gLat, tilt = hero.gTilt;
+    const c = [Math.cos(lat * rad) * Math.cos(lon * rad), Math.cos(lat * rad) * Math.sin(lon * rad), Math.sin(lat * rad)];
+    const e = [-Math.sin(lon * rad), Math.cos(lon * rad), 0];
+    const u = [c[1] * e[2] - c[2] * e[1], c[2] * e[0] - c[0] * e[2], c[0] * e[1] - c[1] * e[0]];
+    const n = [0, 1, 2].map((i) => Math.cos(tilt * rad) * u[i] + Math.sin(tilt * rad) * e[i]);
+    const y = [n[1] * c[2] - n[2] * c[1], n[2] * c[0] - n[0] * c[2], n[0] * c[1] - n[1] * c[0]];
+    return [c[0], y[0], n[0], c[1], y[1], n[1], c[2], y[2], n[2]];
+  }
+
+  let W = 0, H = 0, tw = 0, th = 0, scale = 1, rescaled = false;
+  function resize() {
+    let dpr = Math.min(window.devicePixelRatio || 1, 2) * pace.out;
+    dpr *= Math.min(1, Math.sqrt(quality.pixels / Math.max(1, canvas.clientWidth * canvas.clientHeight * dpr * dpr)));
+    const w = Math.max(2, Math.round(canvas.clientWidth * dpr)), h = Math.max(2, Math.round(canvas.clientHeight * dpr));
+    if (w === W && h === H) return;
+    W = w; H = h; canvas.width = W; canvas.height = H;
+    for (const t of R.sized || []) gl.deleteTexture(t);
+    for (const f of R.sizedFb || []) gl.deleteFramebuffer(f);
+    R.sized = []; R.sizedFb = [];
+    const T = (...a) => { const t = texture(...a); R.sized.push(t); return t; };
+    const B = (...a) => { const f = target(...a); R.sizedFb.push(f); return f; };
+    const N = { filter: gl.NEAREST };
+    R.color = T(W, H, gl.RGBA16F, N); R.dir = T(W, H, R.wide, N);
+    R.pos = [T(W, H, R.wide, N), T(W, H, R.wide, N)];
+    R.traceFb = R.pos.map((p) => B(R.color, R.dir, p)); R.edgeFb = B(R.color);
+    R.hist = [T(W, H, gl.RGBA16F), T(W, H, gl.RGBA16F)]; R.histFb = R.hist.map((t) => B(t));
+    R.hdr = T(W, H, gl.RGBA16F); R.hdrFb = B(R.hdr);
+    R.down = []; R.up = [];
+    let bw = W, bh = H;
+    for (let i = 0; i < 8; i++) {
+      bw = Math.max(1, Math.ceil(bw / 2)); bh = Math.max(1, Math.ceil(bh / 2));
+      const d = T(bw, bh, gl.RGBA16F), u = T(bw, bh, gl.RGBA16F);
+      R.down.push({ t: d, f: B(d), w: bw, h: bh }); R.up.push({ t: u, f: B(u), w: bw, h: bh });
+      if (Math.min(bw, bh) < 6) break;
+    }
+    fresh = true;
+  }
+
+  // ---- Camera ----------------------------------------------------------------------------------------
+  // The pointer moves a goal; the camera follows it like a mass on a fluid head. Left alone, it
+  // settles into a very slow orbit so that the sky keeps sliding through the lens.
+  const NEAR = Math.log(7), FAR = Math.log(140), POLE = 87 * rad;
+  const home = () => ({ az: hero.az * rad, el: hero.el * rad, ld: Math.log(hero.dist) });
+  const goal = home(), cam = home(), spin = { az: 0, el: 0 };
+  const calm = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let idle = 5, drift = 0, sway = 0, paused = false;      // the opening shot is already drifting when it fades in
+  const touch = () => { idle = 0; };
+
+  function moveCamera(dt) {
+    idle += dt;
+    if (!pointers.size) {                              // momentum after release
+      goal.az += spin.az * dt; goal.el += spin.el * dt;
+      const k = Math.exp(-2.4 * dt); spin.az *= k; spin.el *= k;
+    }
+    for (const [key, v] of keys) { const f = held.get(key); if (f) f(v * dt); }
+    // the idle orbit eases in after a pause and out again the moment the viewer takes over
+    const want = calm || paused ? 0 : smooth(2.5, 9, idle);
+    drift += (want - drift) * (1 - Math.exp(-dt * (want > drift ? 0.5 : 5)));
+    goal.az += drift * 0.42 * rad * dt;
+    sway += dt * drift;
+    goal.el = clamp(goal.el, -POLE, POLE); goal.ld = clamp(goal.ld, NEAR, FAR);
+    const q = 1 - Math.exp(-6.5 * dt);
+    cam.az += (goal.az - cam.az) * q; cam.el += (goal.el - cam.el) * q; cam.ld += (goal.ld - cam.ld) * q;
+  }
+
+  const pointers = new Map(); let pinch = 0, clock = 0;
+  const keys = new Map(), held = new Map([
+    ['ArrowLeft', (v) => { goal.az -= v * 0.9; }], ['ArrowRight', (v) => { goal.az += v * 0.9; }],
+    ['ArrowUp', (v) => { goal.el += v * 0.6; }], ['ArrowDown', (v) => { goal.el -= v * 0.6; }],
+    ['+', (v) => { goal.ld -= v * 0.7; }], ['=', (v) => { goal.ld -= v * 0.7; }], ['-', (v) => { goal.ld += v * 0.7; }],
+  ]);
+  function controls() {
+    const on = (t, n, f) => t.addEventListener(n, f, { passive: false });
+    const gap = () => { const [a, b] = [...pointers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+    on(canvas, 'pointerdown', (e) => {
+      e.preventDefault(); touch();
+      try { canvas.setPointerCapture(e.pointerId); } catch {}
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); spin.az = spin.el = 0; clock = e.timeStamp;
+      if (pointers.size === 2) pinch = gap();
+      canvas.style.cursor = 'grabbing';
+    });
+    on(canvas, 'pointermove', (e) => {
+      wake();
+      const p = pointers.get(e.pointerId); if (!p) return;
+      touch();
+      const dx = e.clientX - p.x, dy = e.clientY - p.y; p.x = e.clientX; p.y = e.clientY;
+      if (pointers.size === 2) { const g = gap(); if (pinch > 0 && g > 0) goal.ld += Math.log(pinch / g); pinch = g; return; }
+      if (pointers.size > 2) return;
+      // one sweep across the short side of the window is a bit more than a quarter turn
+      const k = 1.9 / Math.min(canvas.clientWidth, canvas.clientHeight), a = -dx * k, b = dy * k * 0.8;
+      goal.az += a; goal.el += b;
+      const t = Math.max(4, e.timeStamp - clock) / 1000, m = 1 - Math.exp(-t / 0.05); clock = e.timeStamp;
+      spin.az += (clamp(a / t, -3, 3) - spin.az) * m; spin.el += (clamp(b / t, -2, 2) - spin.el) * m;
+    });
+    const up = (e) => {
+      if (!pointers.delete(e.pointerId)) return;
+      touch(); pinch = 0;
+      if (pointers.size || e.timeStamp - clock > 90) spin.az = spin.el = 0;   // held still before letting go
+      if (!pointers.size) canvas.style.cursor = '';
+    };
+    for (const n of ['pointerup', 'pointercancel', 'lostpointercapture']) on(canvas, n, up);
+    on(canvas, 'wheel', (e) => {
+      e.preventDefault(); touch(); wake();
+      goal.ld += clamp(e.deltaY * (e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 400 : 1), -240, 240) * 0.0011;
+    });
+    on(canvas, 'dblclick', (e) => { e.preventDefault(); reset(); });
+    for (const n of ['contextmenu', 'selectstart', 'dragstart', 'gesturestart']) on(document, n, (e) => e.preventDefault());
+    on(window, 'keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (held.has(e.key)) { e.preventDefault(); keys.set(e.key, 1); touch(); return; }
+      if (e.repeat) return;
+      if (e.key === ' ') { e.preventDefault(); paused = !paused; }
+      else if (e.key === 'r' || e.key === 'R' || e.key === 'Home') reset();
+      else if (e.key === 'f' || e.key === 'F') { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen?.().catch(() => {}); }
+    });
+    on(window, 'keyup', (e) => { if (keys.delete(e.key)) touch(); });
+    on(window, 'blur', () => keys.clear());
+  }
+  function reset() {                                    // back to the opening shot by the shortest way round
+    const h = home(), turn = 2 * Math.PI;
+    goal.az = h.az + Math.round((cam.az - h.az) / turn) * turn; goal.el = h.el; goal.ld = h.ld; spin.az = spin.el = 0; touch();
+  }
+  let asleep = 0;                                       // the cursor leaves the frame when it rests
+  function wake() { if (canvas.style.cursor === 'none') canvas.style.cursor = ''; clearTimeout(asleep); asleep = setTimeout(() => { if (!pointers.size) canvas.style.cursor = 'none'; }, 2500); }
+
+  function view() {                                     // camera as rendered: goal tracking plus the idle sway
+    const e = clamp(cam.el + 0.9 * rad * drift * Math.sin(sway * 0.11), -POLE, POLE);
+    return { az: cam.az, el: e, ld: cam.ld };
+  }
+  function cameraUniforms(v) {
+    const a = look.spin, r = Math.exp(v.ld), th = Math.PI / 2 - v.el, s = Math.sin(th), c = Math.cos(th);
+    const rho = Math.sqrt(r * r + a * a * c * c), D = r * r - 2 * r + a * a, Sg = Math.sqrt((r * r + a * a) ** 2 - a * a * D * s * s);
+    const alpha = rho * Math.sqrt(D) / Sg, omega = 2 * a * r / (Sg * Sg), varpi = Sg * s / rho;
+    const q = hero.roll * rad, cq = Math.cos(q), sq = Math.sin(q), aspect = W / H;
+    // close in, the lens widens just enough to keep the whole shadow in frame
+    const fov = (hero.fov + hero.wide * smooth(Math.log(31), NEAR, v.ld)) * rad;
+    let ty = Math.tan(fov / 2), tx = ty * aspect;
+    const need = Math.tan(fov / 2) * 1.6;              // portrait windows keep the disk, not the height
+    if (tx < need) { const k = need / tx; tx *= k; ty *= k; }
+    return {
+      uCam: [r, s, c, v.az], uFido: [alpha, omega * varpi, rho, Math.sqrt(D)], uSigRho: Sg / rho,
+      // right = +e_phi, up = -e_theta, forward = -e_r, rolled about the optical axis
+      uBasis: [0, -sq, cq, 0, -cq, -sq, -1, 0, 0],
+      uLens: [tx, ty, hero.sx * tx, hero.sy * ty], uSpin: a, uUh: 0.985 / (1 + Math.sqrt(1 - a * a)),
+    };
+  }
+
+  // ---- Edge of the shadow --------------------------------------------------------------------------------
+  // The critical curve follows from the constants of motion of the spherical photon orbits, so its
+  // place on the screen is known exactly. Builds a strip along it, returns its width and vertex count.
+  function shadowEdge(C, w, h) {
+    const a = look.spin, [, s, c] = C.uCam, [al, ow, rho] = C.uFido, sr = C.uSigRho, B = C.uBasis, L = C.uLens, N = 96;
+    const lam = (r) => -(r ** 3 - 3 * r * r + a * a * r + a * a) / (a * (r - 1)), eta = (r) => r ** 3 * (4 * a * a - r * (r - 3) ** 2) / (a * (r - 1)) ** 2;
+    const polar = (r) => eta(r) + a * a * c * c - (lam(r) * c / s) ** 2;     // squared polar momentum at the camera
+    const root = (f, lo, hi) => { for (let i = 0; i < 46; i++) { const m = 0.5 * (lo + hi); if (f(m) > 0) lo = m; else hi = m; } return 0.5 * (lo + hi); };
+    const pro = 2 * (1 + Math.cos(2 / 3 * Math.acos(-a))), ret = 2 * (1 + Math.cos(2 / 3 * Math.acos(a)));
+    const mid = root(lam, pro, ret), r1 = root(polar, mid, pro), r2 = root(polar, mid, ret), at = [], out = [];
+    for (let i = 0; i < 2 * N; i++) {
+      const t = Math.PI * i / N, r = 0.5 * (r1 + r2) + 0.5 * (r1 - r2) * Math.cos(t), l = lam(r);
+      const dz = l * al / (l * ow - s * sr), dy = Math.sign(Math.sin(t)) * Math.sqrt(Math.max(0, polar(r))) * (al - ow * dz) / rho, dx = -Math.sqrt(Math.max(0, 1 - dy * dy - dz * dz));
+      const v = [0, 1, 2].map((k) => B[3 * k] * dx + B[3 * k + 1] * dy + B[3 * k + 2] * dz);
+      at.push([((v[0] / v[2] - L[2]) / L[0] * 0.5 + 0.5) * w, ((v[1] / v[2] - L[3]) / L[1] * 0.5 + 0.5) * h]);
+    }
+    // the higher images crowd against the curve from outside, closer together the smaller it is drawn
+    const cx = at.reduce((t, p) => t + p[0], 0) / at.length, cy = at.reduce((t, p) => t + p[1], 0) / at.length;
+    const wide = clamp(0.050 * at.reduce((t, p) => t + Math.hypot(p[0] - cx, p[1] - cy), 0) / at.length, 4, 11);
+    for (let i = 0; i <= 2 * N; i++) {
+      const p = at[i % (2 * N)], q = at[(i + 1) % (2 * N)], o = at[(i + 2 * N - 1) % (2 * N)], x = q[1] - o[1], y = o[0] - q[0];
+      const k = Math.sign(x * (p[0] - cx) + y * (p[1] - cy)) / (Math.hypot(x, y) || 1);
+      for (const d of [-1.8 * k, (1.45 * wide + 1.5) * k]) out.push((p[0] + d * x) / w * 2 - 1, (p[1] + d * y) / h * 2 - 1);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, R.edgeBuffer); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(out), gl.DYNAMIC_DRAW);
+    return { wide, count: out.length / 2 };
+  }
+
+  // ---- Life cycle of the turbulence -------------------------------------------------------------------
+  // Ages, serial numbers and weights of the two generations in every ring of ln r (see flow.glsl).
+  // Near the hole structures live long enough to be drawn out into silk; further out they stay cloudy.
+  const TAU = 2 * Math.PI;
+  function rings(t) {
+    const ages = [], weights = [], offsets = [];
+    for (let j = 0; j < 14; j++) {
+      const orbit = TAU * (Math.exp(1.5 * j * 0.36) + look.spin), T = Math.min(look.life * orbit, look.span);
+      for (let k = 0; k < 2; k++) {
+        const c = t / T + 0.5 * k + hash(j * 3.7 + 0.5), a = c - Math.floor(c);
+        ages.push(a * T + look.born * orbit, Math.floor(c) % 65536); weights.push(Math.sin(Math.PI * a) ** 2);
+        const id = Math.floor(c) % 65536 + 7919 * (2 * j + k); offsets.push(hash(id + 0.1), hash(id + 0.4), hash(id + 0.7));
+      }
+    }
+    return { ages, weights, offsets };
+  }
+
+  const hash = (n) => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+
+  // ---- Frame -----------------------------------------------------------------------------------------
+  let time = 2300, frame = 0, fresh = true, last = null, jitterPrev = [0, 0], flip = 0, fade = 0;
+  const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
+
+  // The volume is rebuilt in slices over several frames. Between rebuilds the gas only moves
+  // by its orbital rotation, which the ray tracer applies exactly (shear included) at lookup, so
+  // the result is the same as rebuilding everything every frame at a fraction of the cost.
+  let slice = 0, buildTime = 0, shownTime = 0, buildRings = null;
+  const shape = () => ({ uDisk: [isco(look.spin), look.rOut, S0, S1], uRadial: R.radial, uS: [S0, S1], uSpin: look.spin });
+  function volumeSlice(k) {
+    const [w, h, d] = quality.vol, n = quality.rows, g = k / n | 0, y0 = Math.round(h * (k % n) / n), y1 = Math.round(h * (k % n + 1) / n);
+    gl.enable(gl.SCISSOR_TEST); gl.scissor(0, y0, w, y1 - y0);
+    draw(R.prog.volume, R.volumeFb[flip ^ 1][g], w, h, { ...shape(), uNoise: R.noise, uRes: [w, h], uLayer: [4 * g, d], uRing: buildRings.ages, uRingW: buildRings.weights, uSkew: [look.skewA, look.skewB, look.skewC], uBoil: [look.boilA, look.boilB, look.boilC],
+      uPrev: R.volume[flip], uLamp: [look.lamp, look.lampZ, look.shade, buildTime - shownTime], uMerge: look.merge });
+    gl.disable(gl.SCISSOR_TEST);
+  }
+  function showVolume() {
+    flip ^= 1; shownTime = buildTime; slice = 0;
+    fillMips(R.volumeMips[flip]);
+  }
+  function startBuild() { buildTime = time; buildRings = rings(time); }
+  function updateVolume(dt) {
+    const n = quality.rows * quality.vol[2] / 4;
+    if (rebuild) {                    // first frame: build it whole, twice so that the shadows are in place
+      for (let i = 0; i < 2; i++) { startBuild(); for (let k = 0; k < n; k++) volumeSlice(k); showVolume(); }
+      rebuild = false;
+    }
+    // a fixed share of the work per second, whatever the frame rate
+    for (let k = clamp(Math.ceil(n * dt / 0.45 - 0.25), 1, 4); k > 0; k--) {
+      if (slice === 0) startBuild();
+      volumeSlice(slice);
+      if (++slice >= n) { showVolume(); break; }
+    }
+  }
+  let rebuild = true;
+
+  function render(dt) {
+    moveCamera(dt);
+    const eye = view(), C = cameraUniforms(eye);
+    const dM = paused ? 0 : dt * look.rate;
+    time += dM;
+    tw = Math.max(2, Math.round(W * scale)); th = Math.max(2, Math.round(H * scale));
+    const jitter = [halton(frame % 16 + 1, 2) - 0.5, halton(frame % 16 + 1, 3) - 0.5];
+    const cur = frame & 1, old = cur ^ 1;
+    const P = R.prog;
+    updateVolume(dt);
+    const now = rings(time);
+    const gas = { ...C, ...shape(), uVolume: R.volume[flip], uFibers: R.fibers, uBody: R.body, uRes: [tw, th], uJitter: jitter, uDeep: look.rDeep, uThick: 0.053,
+      uRing: now.ages, uRingW: now.weights, uRingH: now.offsets, uFine: [look.skewC, look.boilC], uShift: [hash(frame % 4096 + 0.3), hash(frame % 4096 + 0.7)].map((x) => Math.floor(256 * x)), uAge: time - shownTime,
+      uGlow: [look.gain, look.beam, look.tint, look.fine], uTemp: Math.log(look.temp), uVeil: [1 - 0.9 * look.veil, 1, 1 + 1.3 * look.veil] };
+    const rim = shadowEdge(C, tw, th); gas.uRim = rim.wide;
+    draw(P.trace, R.traceFb[cur], tw, th, gas);
+    gl.enable(gl.BLEND); draw(P.edge, R.edgeFb, tw, th, { ...gas, uPos: R.pos[cur] }, rim.count); gl.disable(gl.BLEND);
+    const moved = last ? last.az - eye.az : 0;
+    // how far, in pixels, the image can have shifted because the camera changed latitude or distance
+    const sweep = last && !rescaled ? (Math.abs(last.el - eye.el) + Math.abs(last.ld - eye.ld)) * H * 0.9 / (2 * C.uLens[1]) : 0;
+    draw(P.taa, R.histFb[cur], W, H, { uCur: R.color, uHist: R.hist[old], uPos: R.pos[cur], uPosPrev: R.pos[old], uRes: [W, H], uTraceRes: [tw, th], uJitter: jitter, uJitterPrev: jitterPrev,
+      uMove: [dM, -moved, fresh ? 0 : 1, sweep], uSpin: look.spin, uReach: 1 + (dM * 110 + Math.abs(moved) * 1500) * H / 1080 });
+    // exposure of 1/60 s, like a 24 fps film camera with a closed-down shutter
+    const open = last && dt > 0 ? (1 / 60) / Math.max(dt, 1 / 240) : 0, da = (last ? eye.az - last.az : 0) * open, de = (last ? eye.el - last.el : 0) * open;
+    const turn = [de * Math.sin(eye.az), -de * Math.cos(eye.az), da];
+    draw(P.compose, R.hdrFb, W, H, { uDisk: R.hist[cur], uDir: R.dir, uBody: R.body, uSky: R.sky, uRes: [W, H], uTraceRes: [tw, th], uJitter: jitter, uLens: C.uLens, uGal: galactic(), uTurn: turn, uCrisp: look.crisp,
+      // the wider the view of a pixel, the more stars share it, and the less each of them stands out
+      uStar: [look.starGain * clamp(3.93e-4 * H / C.uLens[1], 0.25, 2), look.starSigma * Math.max(1, Math.min(2, H / 1300)), look.skyGain, look.galaxyGain], uArc: [look.arc, look.arcMax * H / 1080, look.starHue] });
+    const n = R.down.length;
+    for (let i = 0; i < n; i++) {
+      const s = i ? R.down[i - 1] : { t: R.hdr, w: W, h: H }, d = R.down[i];
+      draw(P.down, d.f, d.w, d.h, { uSrc: s.t, uTexel: [1 / s.w, 1 / s.h], uUv: [1 / d.w, 1 / d.h], uFirst: i ? 0 : 1 });
+    }
+    // Every octave of the point spread function carries 0.72 of the energy of the previous one,
+    // which gives the glare the r^-2.5 wings of a real lens instead of a soft ball of light.
+    const e = Array.from({ length: n }, (_, i) => look.wings ** i);
+    let tail = e[n - 1], low = R.down[n - 1];
+    for (let i = n - 2; i >= 0; i--) {
+      tail += e[i]; const own = e[i] / tail, d = R.up[i];
+      draw(P.up, d.f, d.w, d.h, { uSrc: R.down[i].t, uLow: low.t, uTexel: [1 / low.w, 1 / low.h], uUv: [1 / d.w, 1 / d.h], uMix: [own, 1 - own] });
+      low = d;
+    }
+    fade = Math.min(1, fade + dt / 1.6);
+    draw(P.final, null, W, H, { uHdr: R.hdr, uGlare: low.t, uRes: [W, H], uFilm: [look.exposure, look.glare, look.grain, fade * fade * (3 - 2 * fade)], uSeed: frame % 1024, uMean: R.down[n - 1].t, uMeter: [look.meter, look.lean], uTone: [look.vivid, look.punch] });
+    rescaled = false; last = eye; jitterPrev = jitter; fresh = false; frame++;
+  }
+
+  // ---- Pacing -------------------------------------------------------------------------------------------
+  // Resolution follows missed frames, not GPU timings: an idle GPU lowers its clock, so a timer would
+  // report a light load as a heavy one and the picture would be degraded for nothing. Quality climbs
+  // until frames are missed, steps back, and retries after a pause that doubles every time.
+  const MIN = 0.36;
+  const pace = { interval: 0, skip: 1, out: 1, ticks: [], frames: [], calm: 0, roof: 9, until: 0, wait: 12000, stuck: 0, level: 0, probe: 0 };
+  const quantile = (a, q) => [...a].sort((x, y) => x - y)[Math.floor((a.length - 1) * q)];
+  function setScale(v) {
+    v = clamp(v, MIN, 1); pace.frames.length = 0; pace.calm = 0;
+    if (Math.abs(v - scale) > 0.004) { scale = v; rescaled = true; }
+  }
+  function tickRate(ms) {                               // refresh interval, from every animation callback
+    if (ms < 2 || ms > 60) return;
+    pace.ticks.push(ms);
+    if (pace.ticks.length >= 20) { const q = clamp(quantile(pace.ticks, 0.25), 3.9, 34); pace.interval = pace.interval ? Math.min(pace.interval, q) : q; pace.ticks.length = 0; }
+  }
+  function adapt(ms, now) {
+    if (!pace.interval || ms > 400) return;
+    const goalMs = pace.interval * pace.skip, f = pace.frames;
+    f.push(ms); pace.calm++;
+    if (f.length > 30) f.shift();
+    if (f.length >= 6 && quantile(f.slice(-6), 0.5) > goalMs * 2.2) {       // far too slow: act at once
+      const next = scale * clamp(Math.sqrt(goalMs / quantile(f, 0.5)), 0.55, 0.9);
+      if (slower(next)) return;
+      if (scale <= MIN + 0.01) return shrink();
+      return setScale(next);
+    }
+    if (f.length < 30) return;
+    const late = f.filter((x) => x > goalMs * 1.35).length;
+    if (late >= 4) {
+      // The same cadence after every step down means that either the work at output resolution is the
+      // bottleneck or the display itself has become slower. Fewer output pixels tell which.
+      const level = quantile(f, 0.5);
+      pace.stuck = Math.abs(level / pace.level - 1) < 0.04 && level > goalMs * 1.35 ? pace.stuck + 1 : 0; pace.level = level;
+      if (pace.stuck >= 2) {
+        pace.stuck = 0;
+        if (!pace.probe || level < pace.probe * 0.94) { pace.probe = level; return shrink(); }
+        pace.interval = level / pace.skip; pace.probe = 0; return setScale(scale * 1.5);
+      }
+      pace.roof = scale * 0.97; pace.until = now + pace.wait; pace.wait = Math.min(pace.wait * 2, 240000);
+      const next = scale * (late > 12 ? 0.82 : 0.9);
+      if (slower(next)) return;
+      if (scale <= MIN + 0.01) return shrink();
+      return setScale(next);
+    }
+    if (pace.calm > 50 && late === 0 && scale < 1) {
+      const next = Math.min(1, scale * 1.1);
+      if (next < pace.roof || now > pace.until) setScale(next);
+    }
+  }
+  // Sharpness comes first: rather than blur the picture, serve every second or third refresh of the
+  // display. Down to 60 a second that is done early, down to 30 only when the blur would be obvious.
+  function slower(next) {
+    const ms = pace.interval * (pace.skip + 1), fast = ms < 17.5;
+    if (!(fast && next < 0.8 || ms < 34.5 && next < 0.5)) return false;
+    pace.skip++; pace.roof = 9; pace.wait = 12000; setScale(fast ? 1 : Math.max(scale, 0.7)); return true;
+  }
+  function shrink() { if (pace.out > 0.5) pace.out *= 0.8; pace.frames.length = 0; pace.calm = 0; }   // last resort: fewer output pixels
+
+  // ---- Start ------------------------------------------------------------------------------------------
+  // Setup is spread over frames: wait for the driver to finish compiling, then build one static
+  // resource per frame. A browser that has only just been launched may restart its GPU process
+  // and drop the first context, so losing and regaining it is part of the normal path.
+  let stage = -1, then = 0;
+  function boot() {
+    W = H = 0; frame = 0; last = null; fade = 0; fresh = true; rebuild = true; slice = 0;
+    stage = init() ? 0 : -1;
+  }
+  // True once every program is usable. A failed link right after startup usually means the context is
+  // about to be reported lost, so a failure is only believed if it persists.
+  let doubts = 0;
+  function linked(list) {
+    if (R.parallel && !list.every((p) => gl.getProgramParameter(p.p, R.parallel.COMPLETION_STATUS_KHR))) return false;
+    if (list.every((p) => gl.getProgramParameter(p.p, gl.LINK_STATUS))) { doubts = 0; return true; }
+    return ++doubts > 90;
+  }
+  function advanceBoot() {
+    if (stage === 0) { if (!linked([R.prog.noise])) return; chooseTier(); allocate(); stage = 1; return; }
+    if (stage === 1) { const list = Object.values(R.prog); if (!linked(list)) return; list.forEach(ready); stage = 2; return; }
+    stage = buildStatic(stage - 2) ? stage + 1 : 100;
+  }
+  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); stage = -1; });
+  canvas.addEventListener('webglcontextrestored', boot);
+  let count = 0, beat = 0;
+  const tick = (now) => {
+    requestAnimationFrame(tick);
+    tickRate(now - beat); beat = now;
+    if (stage < 0 || gl.isContextLost()) { then = now; return; }
+    if (stage < 100) { advanceBoot(); then = now; return; }
+    if (++count % pace.skip) return;
+    const delta = now - then; then = now;
+    if (frame > 2) adapt(delta, now);
+    resize();
+    render(clamp(delta / 1000, 0, 0.05));
+  };
+  controls(); wake();
+  boot();
+  requestAnimationFrame((t) => { then = t; tick(t); });
+})();
+</script>
+</body>
+</html>
